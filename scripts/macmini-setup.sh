@@ -102,31 +102,43 @@ else
   echo "⚠️  Server belum merespons di port ${PORT}. Cek log di ${LOG_DIR}/saku.err.log"
 fi
 
-# 6. Configure Tailscale Serve HTTPS (recommended for iPhone PWA)
+# 6. Configure Tailscale Serve HTTPS on a dedicated port or Tailscale Service (never clobber port 443!)
+TS_HTTPS_PORT="${TAILSCALE_HTTPS_PORT:-8444}"
+TS_SERVICE="${TAILSCALE_SERVICE:-}"
+
 if command -v tailscale >/dev/null 2>&1; then
   echo ""
-  echo "🔒 Mengaktifkan Tailscale Serve HTTPS untuk iPhone..."
-  if tailscale serve --bg "http://127.0.0.1:${PORT}" >/dev/null 2>&1; then
-    TS_DNS="$(tailscale status --json 2>/dev/null | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log((d.Self?.DNSName || '').replace(/\.$/, ''));" 2>/dev/null || true)"
-    echo "✅ Tailscale Serve aktif!"
-    if [ -n "$TS_DNS" ]; then
-      echo ""
-      echo "📱 BUKA URL INI DI SAFARI iPHONE (pastikan Tailscale aktif di iPhone):"
-      echo "   https://${TS_DNS}"
-      echo ""
-      echo "   Lalu di Safari iPhone: Tap Share → Add to Home Screen → Add!"
+  if [ -n "$TS_SERVICE" ]; then
+    echo "🔒 Mengaktifkan Tailscale Service (${TS_SERVICE}) untuk Saku..."
+    if tailscale serve --bg --service="${TS_SERVICE}" --https=443 "http://127.0.0.1:${PORT}" >/dev/null 2>&1; then
+      echo "✅ Tailscale Service ${TS_SERVICE} aktif! Cek status: tailscale serve status"
+    else
+      echo "⚠️  Gagal mengaktifkan Tailscale Service ${TS_SERVICE}. Pastikan service sudah dibuat di Tailscale Admin Console → Services."
     fi
   else
-    echo "⚠️  Tailscale terpasang tapi belum login / HTTPS belum diaktifkan."
-    echo "   1. Pastikan Tailscale login & HTTPS Certificates aktif di Tailscale Admin Console."
-    echo "   2. Lalu jalankan: tailscale serve --bg http://127.0.0.1:${PORT}"
+    echo "🔒 Mengaktifkan Tailscale Serve HTTPS di port khusus :${TS_HTTPS_PORT} (tidak mengganggu port 443)..."
+    if tailscale serve --bg --https="${TS_HTTPS_PORT}" "http://127.0.0.1:${PORT}" >/dev/null 2>&1; then
+      TS_DNS="$(tailscale status --json 2>/dev/null | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log((d.Self?.DNSName || '').replace(/\.$/, ''));" 2>/dev/null || true)"
+      echo "✅ Tailscale Serve aktif di port :${TS_HTTPS_PORT}!"
+      if [ -n "$TS_DNS" ]; then
+        echo ""
+        echo "📱 BUKA URL INI DI SAFARI iPHONE (pastikan Tailscale aktif di iPhone):"
+        echo "   https://${TS_DNS}:${TS_HTTPS_PORT}"
+        echo ""
+        echo "   Atau untuk nama domain sendiri (https://saku.<tailnet>.ts.net), jalankan:"
+        echo "   TAILSCALE_SERVICE=svc:saku npm run macmini:setup"
+      fi
+    else
+      echo "⚠️  Tailscale terpasang tapi belum login / HTTPS belum diaktifkan."
+      echo "   Jalankan manual: tailscale serve --bg --https=${TS_HTTPS_PORT} http://127.0.0.1:${PORT}"
+    fi
   fi
 else
   echo ""
   echo "💡 Rekomendasi akses iPhone (HTTPS otomatis, aman tanpa buka port router):"
   echo "   1. Install Tailscale di Mac mini (App Store / brew install --cask tailscale) & iPhone"
   echo "   2. Aktifkan MagicDNS & HTTPS di https://login.tailscale.com/admin/dns"
-  echo "   3. Jalankan: tailscale serve --bg http://127.0.0.1:${PORT}"
+  echo "   3. Jalankan: tailscale serve --bg --https=${TS_HTTPS_PORT} http://127.0.0.1:${PORT}"
 fi
 
 echo ""
