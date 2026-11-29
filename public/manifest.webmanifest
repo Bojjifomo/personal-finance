@@ -1,0 +1,27 @@
+{
+  "id": "/?source=pwa",
+  "name": "Saku — Spending & Budget Coach",
+  "short_name": "Saku",
+  "description": "Personal monthly spending tracker by budget category with graphical analytics and AI anti-impulse coaching.",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F6F5F1",
+  "theme_color": "#F6F5F1",
+  "categories": ["finance", "productivity"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

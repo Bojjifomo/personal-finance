@@ -1,0 +1,752 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import express from 'express';
+import { fileURLToPath } from 'node:url';
+import {
+  IMPULSE_TRIGGERS,
+  ensureMonthBudgets,
+  getMonthKey,
+  getSettings,
+  hashPin,
+  initDatabase,
+  prevMonthKey,
+  seedDemoData,
+  setSetting,
+} from './db.mjs';
+import { getMonthlyReport } from './analytics.mjs';
+import { buildLocalCoachSummary, generateAiReview, simulatePurchase } from './ai-coach.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+// Load .env manually if present (zero extra dependencies)
+function loadDotEnv() {
+  const envPath = path.join(ROOT_DIR, '.env');
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (!(key in process.env)) {
+      process.env[key] = val;
+    }
+  }
+}
+
+export function createApp({ dbPath } = {}) {
+  loadDotEnv();
+  const { db, dbPath: resolvedDbPath } = initDatabase(dbPath);
+  const app = express();
+
+  app.use(express.json({ limit: '2mb' }));
+
+  // In-memory session tokens for optional PIN unlock (valid while server runs)
+  const validSessions = new Set();
+
+  function maskSettings(s) {
+    return {
+      payday_day: s.payday_day,
+      accounts: s.accounts,
+      ai_provider: s.ai_provider,
+      ollama_url: s.ollama_url,
+      ollama_model: s.ollama_model,
+      gemini_api_key_set: Boolean(s.gemini_api_key),
+      gemini_model: s.gemini_model,
+      openai_api_key_set: Boolean(s.openai_api_key),
+      openai_base_url: s.openai_base_url,
+      openai_model: s.openai_model,
+      cooling_off_threshold: s.cooling_off_threshold,
+      wants_cap_percent: s.wants_cap_percent,
+      monthly_spending_cap: s.monthly_spending_cap,
+      has_pin: s.has_pin,
+      quick_add_token: s.quick_add_token,
+      impulse_triggers: IMPULSE_TRIGGERS,
+    };
+  }
+
+  // Health endpoint (always open for LaunchAgent / status checks)
+  app.get('/api/health', (_req, res) => {
+    const txCount = db.prepare('SELECT COUNT(*) as c FROM transactions').get().c;
+    const catCount = db.prepare('SELECT COUNT(*) as c FROM categories WHERE is_archived = 0').get().c;
+    res.json({
+      ok: true,
+      app: 'saku',
+      dbPath: resolvedDbPath,
+      transactions: txCount,
+      categories: catCount,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Auth status & PIN verification
+  app.get('/api/auth/status', (req, res) => {
+    const s = getSettings(db);
+    if (!s.has_pin) {
+      return res.json({ pinRequired: false, unlocked: true });
+    }
+    const token = req.headers['x-saku-session'];
+    return res.json({ pinRequired: true, unlocked: Boolean(token && validSessions.has(token)) });
+  });
+
+  app.post('/api/auth/unlock', (req, res) => {
+    const s = getSettings(db);
+    if (!s.has_pin) {
+      return res.json({ unlocked: true, token: null });
+    }
+    const { pin } = req.body || {};
+    if (!pin || hashPin(pin) !== s.app_pin_hash) {
+      return res.status(401).json({ error: 'PIN salah. Coba lagi.' });
+    }
+    const token = crypto.randomBytes(24).toString('hex');
+    validSessions.add(token);
+    return res.json({ unlocked: true, token });
+  });
+
+  // Apple Shortcuts / Webhook Quick-Add endpoint (token-authenticated)
+  app.post('/api/quick-add', (req, res) => {
+    const s = getSettings(db);
+    const providedToken = req.headers['x-quick-add-token'] || req.query.token || req.body?.token;
+    if (s.quick_add_token && providedToken !== s.quick_add_token) {
+      return res.status(401).json({ error: 'Invalid quick-add token' });
+    }
+
+    const { amount, description, category, account, is_impulsive, impulse_trigger, date } = req.body || {};
+    const numAmt = Math.round(Number(String(amount || '').replace(/[^\d]/g, '')));
+    if (!numAmt || numAmt <= 0) {
+      return res.status(400).json({ error: 'Nominal tidak valid' });
+    }
+
+    // Match category by name (case-insensitive) or fallback to Biaya Lain-lain / Food
+    let catRow = null;
+    if (category) {
+      catRow = db
+        .prepare('SELECT id, name FROM categories WHERE LOWER(name) = LOWER(?) AND is_archived = 0')
+        .get(String(category).trim());
+      if (!catRow) {
+        catRow = db
+          .prepare('SELECT id, name FROM categories WHERE LOWER(name) LIKE LOWER(?) AND is_archived = 0 LIMIT 1')
+          .get(`%${String(category).trim()}%`);
+      }
+    }
+    if (!catRow) {
+      catRow = db.prepare('SELECT id, name FROM categories WHERE is_archived = 0 ORDER BY sort_order ASC LIMIT 1').get();
+    }
+
+    const now = new Date();
+    const txDate = /^\d{4}-\d{2}-\d{2}$/.test(date || '')
+      ? date
+      : `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const txTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
+    const info = db
+      .prepare(`
+        INSERT INTO transactions (date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        txDate,
+        txTime,
+        String(description || catRow.name).trim(),
+        catRow.id,
+        numAmt,
+        String(account || s.accounts[0] || 'BCA'),
+        is_impulsive ? 1 : 0,
+        impulse_trigger || null,
+        'Quick-Add'
+      );
+
+    const report = getMonthlyReport(db, txDate.slice(0, 7));
+    const catReport = report.categories.find((c) => c.id === catRow.id);
+
+    res.status(201).json({
+      id: Number(info.lastInsertRowid),
+      category: catRow.name,
+      amount: numAmt,
+      categoryPercentUsed: catReport?.percentUsed ?? 0,
+      categoryRemaining: catReport?.remaining ?? 0,
+      dailySafeToSpend: report.summary.dailySafeToSpend,
+      message: `Tercatat Rp ${numAmt.toLocaleString('id-ID')} di ${catRow.name} (${catReport?.percentUsed ?? 0}% terpakai).`,
+    });
+  });
+
+  // Protect remaining /api/* endpoints when PIN is enabled
+  app.use('/api', (req, res, next) => {
+    const s = getSettings(db);
+    if (!s.has_pin) return next();
+    const token = req.headers['x-saku-session'];
+    if (token && validSessions.has(token)) return next();
+    return res.status(401).json({ error: 'locked', message: 'Masukkan PIN untuk membuka Saku.' });
+  });
+
+  // --- Monthly Report & Analytics ---
+  app.get('/api/report', (req, res) => {
+    const monthKey = req.query.month ? String(req.query.month) : getMonthKey();
+    const report = getMonthlyReport(db, monthKey);
+    res.json(report);
+  });
+
+  // --- Categories & Monthly Budgets ---
+  app.get('/api/categories', (req, res) => {
+    const monthKey = req.query.month ? String(req.query.month) : getMonthKey();
+    ensureMonthBudgets(db, monthKey);
+    const rows = db
+      .prepare(`
+        SELECT c.*, COALESCE(mb.allocated_amount, c.default_budget) AS allocated
+        FROM categories c
+        LEFT JOIN monthly_budgets mb ON mb.category_id = c.id AND mb.month_key = ?
+        WHERE c.is_archived = 0
+        ORDER BY c.group_type ASC, c.sort_order ASC, c.id ASC
+      `)
+      .all(monthKey);
+    res.json({ monthKey, categories: rows });
+  });
+
+  app.post('/api/categories', (req, res) => {
+    const { name, group_type, color, icon, default_budget, monthKey } = req.body || {};
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'Nama pos wajib diisi.' });
+    }
+    const grp = group_type === 'Wants' ? 'Wants' : 'Needs';
+    const budget = Math.max(0, Math.round(Number(default_budget) || 0));
+    const maxSort = db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM categories').get().m;
+
+    try {
+      const info = db
+        .prepare(`
+          INSERT INTO categories (name, group_type, color, icon, default_budget, sort_order)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          String(name).trim(),
+          grp,
+          color || (grp === 'Wants' ? '#B45309' : '#0F766E'),
+          icon || 'tag',
+          budget,
+          maxSort + 1
+        );
+      const id = Number(info.lastInsertRowid);
+      const mk = /^\d{4}-\d{2}$/.test(monthKey || '') ? monthKey : getMonthKey();
+      db.prepare('INSERT OR REPLACE INTO monthly_budgets (month_key, category_id, allocated_amount) VALUES (?, ?, ?)').run(
+        mk,
+        id,
+        budget
+      );
+      res.status(201).json({ id, name: String(name).trim(), group_type: grp, allocated: budget });
+    } catch (err) {
+      res.status(400).json({ error: err.message.includes('UNIQUE') ? 'Nama pos sudah ada.' : err.message });
+    }
+  });
+
+  app.put('/api/categories/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Pos tidak ditemukan.' });
+
+    const { name, group_type, color, icon, default_budget, allocated, monthKey, is_archived } = req.body || {};
+    const newName = name !== undefined ? String(name).trim() : existing.name;
+    const newGroup = group_type === 'Wants' || group_type === 'Needs' ? group_type : existing.group_type;
+    const newColor = color || existing.color;
+    const newIcon = icon || existing.icon;
+    const newDefault = default_budget !== undefined ? Math.max(0, Math.round(Number(default_budget) || 0)) : existing.default_budget;
+    const newArchived = is_archived !== undefined ? (is_archived ? 1 : 0) : existing.is_archived;
+
+    try {
+      db.prepare(`
+        UPDATE categories
+        SET name = ?, group_type = ?, color = ?, icon = ?, default_budget = ?, is_archived = ?
+        WHERE id = ?
+      `).run(newName, newGroup, newColor, newIcon, newDefault, newArchived, id);
+
+      if (allocated !== undefined && /^\d{4}-\d{2}$/.test(monthKey || '')) {
+        const amt = Math.max(0, Math.round(Number(allocated) || 0));
+        db.prepare(`
+          INSERT INTO monthly_budgets (month_key, category_id, allocated_amount, updated_at)
+          VALUES (?, ?, ?, datetime('now'))
+          ON CONFLICT(month_key, category_id)
+          DO UPDATE SET allocated_amount = excluded.allocated_amount, updated_at = datetime('now')
+        `).run(monthKey, id, amt);
+      }
+
+      res.json({ ok: true, id });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/budgets/bulk', (req, res) => {
+    const { monthKey, allocations } = req.body || {};
+    if (!/^\d{4}-\d{2}$/.test(monthKey || '') || !Array.isArray(allocations)) {
+      return res.status(400).json({ error: 'Format monthKey/allocations tidak valid.' });
+    }
+    const stmt = db.prepare(`
+      INSERT INTO monthly_budgets (month_key, category_id, allocated_amount, updated_at)
+      VALUES (?, ?, ?, datetime('now'))
+      ON CONFLICT(month_key, category_id)
+      DO UPDATE SET allocated_amount = excluded.allocated_amount, updated_at = datetime('now')
+    `);
+    const updateDefault = db.prepare('UPDATE categories SET default_budget = ? WHERE id = ?');
+    for (const item of allocations) {
+      const amt = Math.max(0, Math.round(Number(item.allocated) || 0));
+      stmt.run(monthKey, Number(item.categoryId), amt);
+      if (item.updateDefault) {
+        updateDefault.run(amt, Number(item.categoryId));
+      }
+    }
+    res.json({ ok: true, count: allocations.length });
+  });
+
+  app.post('/api/budgets/copy-prev', (req, res) => {
+    const { monthKey } = req.body || {};
+    if (!/^\d{4}-\d{2}$/.test(monthKey || '')) {
+      return res.status(400).json({ error: 'monthKey tidak valid.' });
+    }
+    const prev = prevMonthKey(monthKey);
+    const prevRows = db.prepare('SELECT category_id, allocated_amount FROM monthly_budgets WHERE month_key = ?').all(prev);
+    if (prevRows.length === 0) {
+      return res.status(404).json({ error: `Belum ada alokasi tersimpan di bulan ${prev}.` });
+    }
+    const stmt = db.prepare(`
+      INSERT INTO monthly_budgets (month_key, category_id, allocated_amount, updated_at)
+      VALUES (?, ?, ?, datetime('now'))
+      ON CONFLICT(month_key, category_id)
+      DO UPDATE SET allocated_amount = excluded.allocated_amount, updated_at = datetime('now')
+    `);
+    for (const r of prevRows) {
+      stmt.run(monthKey, r.category_id, r.allocated_amount);
+    }
+    res.json({ ok: true, copiedFrom: prev, count: prevRows.length });
+  });
+
+  // --- Transactions CRUD ---
+  app.get('/api/transactions', (req, res) => {
+    const { month, categoryId, group, impulsive, search, account } = req.query;
+    const where = [];
+    const params = [];
+
+    if (month && /^\d{4}-\d{2}$/.test(String(month))) {
+      where.push('t.date LIKE ?');
+      params.push(`${month}-%`);
+    }
+    if (categoryId) {
+      where.push('t.category_id = ?');
+      params.push(Number(categoryId));
+    }
+    if (group === 'Needs' || group === 'Wants') {
+      where.push('c.group_type = ?');
+      params.push(group);
+    }
+    if (impulsive === '1' || impulsive === 'true') {
+      where.push('t.is_impulsive = 1');
+    }
+    if (account) {
+      where.push('t.account = ?');
+      params.push(String(account));
+    }
+    if (search && String(search).trim()) {
+      where.push('(LOWER(t.description) LIKE LOWER(?) OR LOWER(c.name) LIKE LOWER(?) OR LOWER(COALESCE(t.note, "")) LIKE LOWER(?))');
+      const q = `%${String(search).trim()}%`;
+      params.push(q, q, q);
+    }
+
+    const sql = `
+      SELECT
+        t.*,
+        c.name AS category_name,
+        c.group_type,
+        c.color AS category_color,
+        c.icon AS category_icon
+      FROM transactions t
+      JOIN categories c ON c.id = t.category_id
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY t.date DESC, t.time DESC, t.id DESC
+      LIMIT 500
+    `;
+    const rows = db.prepare(sql).all(...params);
+    res.json({ transactions: rows });
+  });
+
+  app.post('/api/transactions', (req, res) => {
+    const { date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note } = req.body || {};
+    const numAmt = Math.round(Number(amount));
+    if (!numAmt || numAmt <= 0) return res.status(400).json({ error: 'Nominal harus lebih dari 0.' });
+    if (!category_id) return res.status(400).json({ error: 'Pilih pos pengeluaran.' });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return res.status(400).json({ error: 'Tanggal tidak valid.' });
+
+    const cat = db.prepare('SELECT id, name FROM categories WHERE id = ?').get(Number(category_id));
+    if (!cat) return res.status(400).json({ error: 'Pos pengeluaran tidak ditemukan.' });
+
+    const desc = String(description || '').trim() || cat.name;
+    const txTime = /^\d{2}:\d{2}$/.test(time || '') ? time : new Date().toTimeString().slice(0, 5);
+
+    const info = db
+      .prepare(`
+        INSERT INTO transactions (date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        date,
+        txTime,
+        desc,
+        cat.id,
+        numAmt,
+        String(account || 'BCA'),
+        is_impulsive ? 1 : 0,
+        is_impulsive ? impulse_trigger || null : null,
+        note ? String(note).trim() : null
+      );
+
+    const created = db
+      .prepare(`
+        SELECT t.*, c.name AS category_name, c.group_type, c.color AS category_color, c.icon AS category_icon
+        FROM transactions t JOIN categories c ON c.id = t.category_id
+        WHERE t.id = ?
+      `)
+      .get(Number(info.lastInsertRowid));
+
+    res.status(201).json({ transaction: created });
+  });
+
+  app.put('/api/transactions/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
+    if (!existing) return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
+
+    const { date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note } = req.body || {};
+    const numAmt = amount !== undefined ? Math.round(Number(amount)) : existing.amount;
+    if (!numAmt || numAmt <= 0) return res.status(400).json({ error: 'Nominal harus lebih dari 0.' });
+
+    const impFlag = is_impulsive !== undefined ? (is_impulsive ? 1 : 0) : existing.is_impulsive;
+
+    db.prepare(`
+      UPDATE transactions
+      SET date = ?, time = ?, description = ?, category_id = ?, amount = ?, account = ?,
+          is_impulsive = ?, impulse_trigger = ?, note = ?
+      WHERE id = ?
+    `).run(
+      /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : existing.date,
+      /^\d{2}:\d{2}$/.test(time || '') ? time : existing.time,
+      description !== undefined ? String(description).trim() || existing.description : existing.description,
+      category_id ? Number(category_id) : existing.category_id,
+      numAmt,
+      account !== undefined ? String(account) : existing.account,
+      impFlag,
+      impFlag ? (impulse_trigger !== undefined ? impulse_trigger || null : existing.impulse_trigger) : null,
+      note !== undefined ? (note ? String(note).trim() : null) : existing.note,
+      id
+    );
+
+    const updated = db
+      .prepare(`
+        SELECT t.*, c.name AS category_name, c.group_type, c.color AS category_color, c.icon AS category_icon
+        FROM transactions t JOIN categories c ON c.id = t.category_id
+        WHERE t.id = ?
+      `)
+      .get(id);
+
+    res.json({ transaction: updated });
+  });
+
+  app.delete('/api/transactions/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const info = db.prepare('DELETE FROM transactions WHERE id = ?').run(id);
+    if (info.changes === 0) return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
+    res.json({ ok: true, deletedId: id });
+  });
+
+  // --- AI Coach & Pre-Purchase Simulator ---
+  app.get('/api/ai/local', (req, res) => {
+    const monthKey = req.query.month ? String(req.query.month) : getMonthKey();
+    const report = getMonthlyReport(db, monthKey);
+    const settings = getSettings(db);
+    const local = buildLocalCoachSummary(report, settings);
+    const history = db
+      .prepare('SELECT id, month_key, provider, model, summary_json, created_at FROM ai_reviews WHERE month_key = ? ORDER BY id DESC LIMIT 5')
+      .all(monthKey)
+      .map((r) => ({
+        id: r.id,
+        monthKey: r.month_key,
+        provider: r.provider,
+        model: r.model,
+        createdAt: r.created_at,
+        summary: JSON.parse(r.summary_json),
+      }));
+    res.json({ local, history });
+  });
+
+  app.post('/api/ai/review', async (req, res) => {
+    try {
+      const { monthKey, provider } = req.body || {};
+      const mk = /^\d{4}-\d{2}$/.test(monthKey || '') ? monthKey : getMonthKey();
+      const review = await generateAiReview(db, mk, provider);
+      res.json({ review });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/ai/simulate', (req, res) => {
+    try {
+      const result = simulatePurchase(db, req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // --- Settings ---
+  app.get('/api/settings', (_req, res) => {
+    res.json(maskSettings(getSettings(db)));
+  });
+
+  app.put('/api/settings', (req, res) => {
+    const body = req.body || {};
+    const allowedSimple = [
+      'payday_day',
+      'ai_provider',
+      'ollama_url',
+      'ollama_model',
+      'gemini_model',
+      'openai_base_url',
+      'openai_model',
+      'cooling_off_threshold',
+      'wants_cap_percent',
+      'monthly_spending_cap',
+    ];
+    for (const key of allowedSimple) {
+      if (body[key] !== undefined) {
+        setSetting(db, key, body[key]);
+      }
+    }
+    if (Array.isArray(body.accounts) && body.accounts.length > 0) {
+      setSetting(
+        db,
+        'accounts',
+        JSON.stringify(body.accounts.map((a) => String(a).trim()).filter(Boolean))
+      );
+    }
+    if (typeof body.gemini_api_key === 'string' && body.gemini_api_key.trim()) {
+      setSetting(db, 'gemini_api_key', body.gemini_api_key.trim());
+    }
+    if (typeof body.openai_api_key === 'string' && body.openai_api_key.trim()) {
+      setSetting(db, 'openai_api_key', body.openai_api_key.trim());
+    }
+    if (body.clear_pin === true) {
+      db.prepare("DELETE FROM settings WHERE key = 'app_pin_hash'").run();
+      validSessions.clear();
+    } else if (typeof body.new_pin === 'string' && body.new_pin.trim().length >= 4) {
+      setSetting(db, 'app_pin_hash', hashPin(body.new_pin.trim()));
+      validSessions.clear();
+    }
+    if (body.rotate_quick_add_token === true) {
+      setSetting(db, 'quick_add_token', crypto.randomBytes(12).toString('hex'));
+    }
+
+    res.json(maskSettings(getSettings(db)));
+  });
+
+  // --- Data Tools: CSV Export / Import / Demo Seed / Reset ---
+  app.get('/api/export/csv', (req, res) => {
+    const month = req.query.month ? String(req.query.month) : '';
+    const rows = month && /^\d{4}-\d{2}$/.test(month)
+      ? db
+          .prepare(`
+            SELECT t.date, t.time, t.description, c.name AS category, c.group_type, t.amount, t.account, t.is_impulsive, t.impulse_trigger, t.note
+            FROM transactions t JOIN categories c ON c.id = t.category_id
+            WHERE t.date LIKE ?
+            ORDER BY t.date ASC, t.time ASC
+          `)
+          .all(`${month}-%`)
+      : db
+          .prepare(`
+            SELECT t.date, t.time, t.description, c.name AS category, c.group_type, t.amount, t.account, t.is_impulsive, t.impulse_trigger, t.note
+            FROM transactions t JOIN categories c ON c.id = t.category_id
+            ORDER BY t.date ASC, t.time ASC
+          `)
+          .all();
+
+    const header = 'Date,Time,Description,Category,Group,Total,Account,Impulsive,Trigger,Note';
+    const esc = (v) => {
+      const s = v === null || v === undefined ? '' : String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = [header, ...rows.map((r) => [
+      r.date, r.time, r.description, r.category, r.group_type, r.amount, r.account, r.is_impulsive ? 'Yes' : 'No', r.impulse_trigger || '', r.note || '',
+    ].map(esc).join(','))];
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="saku-spending${month ? '-' + month : ''}.csv"`);
+    res.send(lines.join('\n'));
+  });
+
+  app.post('/api/import/csv', (req, res) => {
+    const { csvText } = req.body || {};
+    if (!csvText || typeof csvText !== 'string') {
+      return res.status(400).json({ error: 'File CSV kosong.' });
+    }
+
+    const lines = csvText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length < 2) return res.status(400).json({ error: 'CSV harus memiliki header dan minimal 1 baris data.' });
+
+    const parseLine = (line) => {
+      const out = [];
+      let cur = '';
+      let inQ = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQ && line[i + 1] === '"') {
+            cur += '"';
+            i++;
+          } else {
+            inQ = !inQ;
+          }
+        } else if (ch === ',' && !inQ) {
+          out.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      out.push(cur.trim());
+      return out;
+    };
+
+    // Find header row (supports both Saku CSV and user's Google Sheet "Spending" tab with Date/Description/Category/Total)
+    let headerIdx = 0;
+    let headers = [];
+    for (let i = 0; i < Math.min(lines.length, 10); i++) {
+      const cols = parseLine(lines[i]).map((h) => h.toLowerCase());
+      if (cols.some((c) => c.includes('date') || c.includes('tanggal')) && cols.some((c) => c.includes('total') || c.includes('amount') || c.includes('nominal'))) {
+        headerIdx = i;
+        headers = cols;
+        break;
+      }
+    }
+    if (headers.length === 0) {
+      return res.status(400).json({ error: 'Header CSV tidak dikenali. Pastikan ada kolom Date, Description, Category, Total.' });
+    }
+
+    const idxDate = headers.findIndex((h) => h.includes('date') || h.includes('tanggal'));
+    const idxDesc = headers.findIndex((h) => h.includes('desc') || h.includes('ket') || h.includes('item'));
+    const idxCat = headers.findIndex((h) => h.includes('cat') || h.includes('pos'));
+    const idxAmt = headers.findIndex((h) => h.includes('total') || h.includes('amount') || h.includes('nominal'));
+    const idxAcc = headers.findIndex((h) => h.includes('acc') || h.includes('akun'));
+    const idxTime = headers.findIndex((h) => h.includes('time') || h.includes('jam'));
+    const idxImp = headers.findIndex((h) => h.includes('impuls'));
+    const idxTrig = headers.findIndex((h) => h.includes('trig') || h.includes('pemicu'));
+
+    const allCats = db.prepare('SELECT id, name FROM categories WHERE is_archived = 0').all();
+    const catMap = new Map(allCats.map((c) => [c.name.toLowerCase(), c.id]));
+    const fallbackCatId = catMap.get('biaya lain-lain') || allCats[0]?.id;
+
+    const normalizeDate = (raw) => {
+      if (!raw) return null;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+      const m = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+      if (m) {
+        const a = Number(m[1]);
+        const b = Number(m[2]);
+        const y = Number(m[3]);
+        // Assume DD/MM/YYYY if first > 12, else DD/MM/YYYY (Indonesian locale default)
+        const day = a > 12 ? a : a;
+        const mon = a > 12 ? b : b;
+        if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+          return `${y}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        }
+      }
+      const d = new Date(raw);
+      if (!Number.isNaN(d.getTime())) {
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      }
+      return null;
+    };
+
+    const insertTx = db.prepare(`
+      INSERT INTO transactions (date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    let imported = 0;
+    let skipped = 0;
+
+    for (let i = headerIdx + 1; i < lines.length; i++) {
+      const cols = parseLine(lines[i]);
+      const d = normalizeDate(cols[idxDate]);
+      const amtRaw = (cols[idxAmt] || '').replace(/[^\d.-]/g, '');
+      const amt = Math.round(Number(amtRaw));
+      if (!d || !amt || amt <= 0) {
+        skipped++;
+        continue;
+      }
+      const catName = (cols[idxCat] || '').trim();
+      let cid = catMap.get(catName.toLowerCase());
+      if (!cid && catName) {
+        const info = db
+          .prepare('INSERT INTO categories (name, group_type, color, icon, default_budget, sort_order) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(catName, 'Needs', '#64748B', 'tag', 0, 50);
+        cid = Number(info.lastInsertRowid);
+        catMap.set(catName.toLowerCase(), cid);
+      }
+      cid = cid || fallbackCatId;
+
+      const desc = (idxDesc >= 0 ? cols[idxDesc] : '') || catName || 'Pengeluaran';
+      const acc = (idxAcc >= 0 && cols[idxAcc]) || 'BCA';
+      const time = idxTime >= 0 && /^\d{2}:\d{2}$/.test(cols[idxTime] || '') ? cols[idxTime] : '12:00';
+      const imp = idxImp >= 0 && /^(1|yes|true|ya|impulsif)$/i.test(cols[idxImp] || '') ? 1 : 0;
+      const trig = idxTrig >= 0 && cols[idxTrig] ? cols[idxTrig] : null;
+
+      insertTx.run(d, time, desc, cid, amt, acc, imp, imp ? trig : null, 'Imported CSV');
+      imported++;
+    }
+
+    res.json({ ok: true, imported, skipped });
+  });
+
+  app.post('/api/demo/seed', (req, res) => {
+    const mk = req.body?.monthKey || getMonthKey();
+    const inserted = seedDemoData(db, mk);
+    res.json({ ok: true, inserted });
+  });
+
+  app.post('/api/demo/clear', (_req, res) => {
+    const info = db.prepare('DELETE FROM transactions').run();
+    db.prepare('DELETE FROM ai_reviews').run();
+    res.json({ ok: true, deletedTransactions: info.changes });
+  });
+
+  // Serve built frontend static files in production / unified mode
+  const distDir = path.join(ROOT_DIR, 'dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir, { index: false }));
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    app.get('/', (_req, res) => {
+      res.status(200).send('Saku API is running. Run `npm run build` to serve the PWA UI, or open Vite dev server.');
+    });
+  }
+
+  return { app, db };
+}
+
+// Direct server start when executed as main entry
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isMain) {
+  loadDotEnv();
+  const PORT = Number(process.env.PORT || 3456);
+  const HOST = process.env.HOST || '127.0.0.1';
+  const { app } = createApp();
+  app.listen(PORT, HOST, () => {
+    console.log(`Saku Spending Tracker running at http://${HOST}:${PORT}`);
+  });
+}

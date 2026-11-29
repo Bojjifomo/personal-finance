@@ -1,0 +1,35 @@
+{
+  "name": "saku-spending-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted iPhone PWA spending tracker with monthly pos budgeting, graphical analytics, and AI anti-impulse coach for Mac mini.",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "dev:server": "node --no-warnings=ExperimentalWarning --watch server/index.mjs",
+    "dev:client": "vite --host 0.0.0.0 --port 5173",
+    "dev": "node --no-warnings=ExperimentalWarning server/index.mjs",
+    "build": "tsc --noEmit && vite build",
+    "start": "NODE_ENV=production node --no-warnings=ExperimentalWarning server/index.mjs",
+    "test": "node --no-warnings=ExperimentalWarning --test tests/api.test.mjs",
+    "saku": "node --no-warnings=ExperimentalWarning scripts/saku-cli.mjs",
+    "import:csv": "node --no-warnings=ExperimentalWarning scripts/import-gsheet-csv.mjs",
+    "macmini:setup": "bash scripts/macmini-setup.sh",
+    "macmini:status": "bash scripts/macmini-status.sh",
+    "backup": "bash scripts/backup-db.sh"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}
