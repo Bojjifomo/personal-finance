@@ -7,19 +7,21 @@ Struktur pos-pos pengeluaran diadaptasi langsung dari template budgeting (`Needs
 ## Fitur Utama
 
 - **Ringkasan & Pos-Pos Pengeluaran**: Hero gauge bulanan, countdown hari gajian, **Batas Aman / Hari (Safe-to-Spend)**, indikator pace vs hari berjalan, dan progress bar tiap pos (`Needs` vs `Wants`).
-- **Catat Cepat (< 5 Detik di iPhone)**: Bottom sheet satu tangan dengan numeric keypad, chip nominal cepat, **live preview dampak budget sebelum simpan**, dan tag `Terencana` vs `Impulsif` + pemicu emosi.
+- **Catat Cepat + Scan Foto Struk / Screenshot QRIS**: Bottom sheet satu tangan dengan tombol **Foto / Galeri** untuk scan struk belanja, m-BCA, GoPay, atau QRIS. Otomatis membaca nominal, merchant, tanggal, akun, dan menebak pos kategorinya — didukung **Apple Vision OCR bawaan Mac mini (offline, gratis)** serta **Gemini / OpenAI / Ollama Vision**.
+- **2 Pilihan Kategori (Dual-Pos)**: Bisa pilih 1 pos (super cepat) atau **2 pos sekaligus** (mode **Tag ke-2** atau **Bagi Nominal / Split** antar 2 pos tanpa double-counting di total budget).
+- **Analisa Keterangan Otomatis**:
+  - Saran kategori real-time saat mengetik keterangan (belajar dari riwayat transaksimu + kamus merchant Indonesia + deteksi 2 kategori & pemicu impulsif).
+  - **Audit Kesesuaian Kategori** di tab Analitik: otomatis mendeteksi transaksi yang keterangannya kurang pas dengan posnya + tombol 1-tap *Pindahkan* atau *Jadikan Pos ke-2*, plus daftar kata kunci/merchant paling boros.
 - **Analitik Grafis Interaktif**:
   - Kurva **Burn-Down / Kecepatan Spending** (aktual kumulatif vs garis batas ideal harian)
-  - **Distribusi Donut** per pos
-  - **Tren 6 Bulan** (total spending vs porsi impulsif vs budget)
-  - **Alokasi vs Realisasi** per pos
-  - **Pola Hari (Weekday vs Weekend), Jam Rawan (Late Night), Pemicu Impulsif, & Bocor Halus (Latte Factor)**
+  - **Distribusi Donut** per pos, **Tren 6 Bulan**, **Alokasi vs Realisasi** per pos
+  - **Pola Hari (Weekday vs Weekend), Jam Rawan (Late Night), Pemicu Impulsif, Bocor Halus (Latte Factor), & Analisa Keterangan**
 - **AI Coach & Simulator "Boleh Beli Nggak?"**:
   - Skor Disiplin (0–100), batas konkret minggu ini, temuan spesifik angka Rupiah, dan langkah anti-impulsif.
   - Bekerja **hybrid**: **Local Behavioral Engine** (selalu aktif offline/gratis) + opsi **Ollama lokal di Mac mini** (100% privat), **Gemini API**, atau **OpenAI API**.
   - Simulator pra-belanja: cek berapa hari jatah budget yang termakan & verdict (`Aman` / `Pikir 24 Jam` / `Tahan Dulu!`) sebelum checkout.
 - **Impor / Ekspor CSV & Apple Shortcuts**: Mendukung impor langsung dari CSV tab `Spending` Google Sheet + endpoint `POST /api/quick-add` untuk iPhone Back Tap / Action Button.
-- **Zero External DB**: Menggunakan SQLite bawaan Node 22 (`node:sqlite` mode WAL) — 1 proses, 1 file database (`data/saku.db`).
+- **Zero External DB**: Menggunakan SQLite bawaan Node 22 (`node:sqlite` mode WAL) dengan auto-migrasi aman — 1 proses, 1 file database (`data/saku.db`).
 
 ## Quick Start
 
@@ -38,7 +40,7 @@ npm run macmini:setup
 
 Baca panduan lengkap Mac mini → iPhone (Tailscale HTTPS, Always-On, Apple Shortcuts, Ollama, iCloud Backup) di [`docs/MACMINI_IPHONE_SETUP.md`](./docs/MACMINI_IPHONE_SETUP.md).
 
-## CLI & Operational Tools
+## CLI, Harness & Operational Tools
 
 ```bash
 # Cek status LaunchAgent, HTTP API, SQLite, Tailscale & Ollama
@@ -47,17 +49,19 @@ npm run macmini:status
 # Backup aman SQLite (atomic WAL-safe, rotasi 30 file)
 npm run backup
 
-# Catat & audit langsung dari terminal Mac mini
-npm run saku -- summary
-npm run saku -- audit
-npm run saku -- add 45000 Food "Nasi padang" --account="QRIS / GoPay"
-npm run saku -- add 78000 Coffee "Kopi susu sore" --impulsive --trigger="Laper / Bosen"
+# Catat, analisa keterangan, scan struk, & ekspor audit Markdown dari terminal Mac mini
+npm run saku -- summary 2026-12
+npm run saku -- audit 2026-12 --markdown
+npm run saku -- categorize "Makan siang nasi padang & es kopi susu Fore"
+npm run saku -- scan ~/Desktop/struk-qris.jpg
+npm run saku -- add 100000 Food "Makan siang & kopi" --secondary=Coffee --split=35000
 
 # Impor CSV dari Google Sheet tab Spending
 npm run import:csv -- ~/Downloads/Spending.csv
 
-# Jalankan automated tests
+# Jalankan automated tests & Categorizer/OCR Evaluation Harness
 npm test
+npm run eval
 ```
 
 ## Project Skills

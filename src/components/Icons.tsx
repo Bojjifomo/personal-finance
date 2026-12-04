@@ -136,6 +136,19 @@ export const IconSmartphone: React.FC<IconProps> = ({ size = 18, className }) =>
   </svg>
 );
 
+export const IconCamera: React.FC<IconProps> = ({ size = 18, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+    <circle cx="12" cy="13" r="4" />
+  </svg>
+);
+
+export const IconWand: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg {...base(size, className)}>
+    <path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8L19 13M17.8 6.2L19 5M3 21l9-9M12.2 6.2L11 5" />
+  </svg>
+);
+
 export function CategoryIcon({ name, size = 17 }: { name: string; size?: number }) {
   switch (name) {
     case 'utensils':

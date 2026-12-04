@@ -160,6 +160,20 @@ export function buildLocalCoachSummary(report, settings) {
     );
   }
 
+  if (report.descriptionInsights?.mismatchSuggestions?.length > 0) {
+    const m = report.descriptionInsights.mismatchSuggestions[0];
+    key_findings.push(
+      `Analisa keterangan menemukan ${report.descriptionInsights.mismatchSuggestions.length} transaksi berpotensi kurang pas posnya (misal "${m.description}" di ${m.currentCategoryName} → lebih cocok ${m.suggestedCategoryName}).`
+    );
+  } else if (report.descriptionInsights?.topKeywords?.length > 0) {
+    const kw = report.descriptionInsights.topKeywords[0];
+    if (kw.count >= 2) {
+      key_findings.push(
+        `Kata kunci paling sering muncul di keterangan: "${kw.keyword}" (${kw.count}x, total ${fmtRp(kw.totalAmount)}).`
+      );
+    }
+  }
+
   // 3. Concrete Boundaries ("Batasan")
   const boundaries = [
     {

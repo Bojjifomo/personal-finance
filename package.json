@@ -14,6 +14,7 @@
     "build": "tsc --noEmit && vite build",
     "start": "NODE_ENV=production node --no-warnings=ExperimentalWarning server/index.mjs",
     "test": "node --no-warnings=ExperimentalWarning --test tests/api.test.mjs",
+    "eval": "node --no-warnings=ExperimentalWarning tests/categorizer-eval.mjs",
     "saku": "node --no-warnings=ExperimentalWarning scripts/saku-cli.mjs",
     "import:csv": "node --no-warnings=ExperimentalWarning scripts/import-gsheet-csv.mjs",
     "macmini:setup": "bash scripts/macmini-setup.sh",

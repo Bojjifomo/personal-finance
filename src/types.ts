@@ -16,6 +16,8 @@ export interface CategoryReport {
   status: StatusLevel;
   txCount: number;
   impulsiveSpent: number;
+  secondaryTaggedAmount?: number;
+  secondaryTaggedCount?: number;
   dailySafe: number;
 }
 
@@ -29,12 +31,96 @@ export interface Transaction {
   group_type: GroupType;
   category_color: string;
   category_icon: string;
+  secondary_category_id?: number | null;
+  secondary_category_name?: string | null;
+  secondary_group_type?: GroupType | null;
+  secondary_category_color?: string | null;
+  secondary_category_icon?: string | null;
+  secondary_amount?: number;
+  receipt_meta?: string | null;
   amount: number;
   account: string;
   is_impulsive: number;
   impulse_trigger: string | null;
   note: string | null;
   created_at: string;
+}
+
+export interface DescriptionInsights {
+  topKeywords: {
+    keyword: string;
+    count: number;
+    totalAmount: number;
+    impulsiveCount: number;
+    categories: string[];
+  }[];
+  mismatchSuggestions: {
+    txId: number;
+    date: string;
+    description: string;
+    amount: number;
+    currentCategoryId: number;
+    currentCategoryName: string;
+    suggestedCategoryId: number;
+    suggestedCategoryName: string;
+    suggestedGroupType: GroupType;
+    reason: string;
+    suggestDual: boolean;
+  }[];
+  dualCategoryPairs: {
+    pair: string;
+    primaryName: string;
+    secondaryName: string;
+    count: number;
+    totalAmount: number;
+    splitAmount: number;
+  }[];
+}
+
+export interface CategorizeResult {
+  primary: {
+    categoryId: number;
+    categoryName: string;
+    groupType: GroupType;
+    color: string;
+    score: number;
+    reasons: string[];
+  } | null;
+  secondary: {
+    categoryId: number;
+    categoryName: string;
+    groupType: GroupType;
+    color: string;
+    score: number;
+    reasons: string[];
+    suggestedSplitRatio?: number;
+  } | null;
+  confidence: number;
+  reasons: string[];
+  suggestImpulsive: boolean;
+  suggestedTrigger: string | null;
+  suggestedAccount: string | null;
+  source: 'history' | 'rules' | 'hybrid' | 'none';
+}
+
+export interface ReceiptScanResult {
+  ok: boolean;
+  engine: string;
+  amount: number;
+  description: string;
+  merchant: string;
+  items: string[];
+  date: string | null;
+  time: string | null;
+  account: string;
+  primary_category_id: number | null;
+  secondary_category_id: number | null;
+  secondary_amount: number;
+  is_impulsive: boolean;
+  impulse_trigger: string | null;
+  reasoning: string;
+  rawOcrText: string;
+  fallbackNotice?: string | null;
 }
 
 export interface DailyPoint {
@@ -111,6 +197,7 @@ export interface MonthlyReport {
     weekdayTotal: number;
     weekendShare: number;
   };
+  descriptionInsights?: DescriptionInsights;
   recentTransactions: Transaction[];
 }
 
@@ -161,6 +248,7 @@ export interface AppSettings {
   ai_provider: 'local' | 'ollama' | 'gemini' | 'openai';
   ollama_url: string;
   ollama_model: string;
+  ollama_vision_model?: string;
   gemini_api_key_set: boolean;
   gemini_model: string;
   openai_api_key_set: boolean;
@@ -172,4 +260,5 @@ export interface AppSettings {
   has_pin: boolean;
   quick_add_token: string;
   impulse_triggers: string[];
+  native_ocr_available?: boolean;
 }

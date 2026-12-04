@@ -5,12 +5,14 @@ import { formatRp } from '../utils/format';
 interface AnalyticsViewProps {
   report: MonthlyReport;
   onSelectCategory: (categoryId: number) => void;
+  onRecategorize?: (txId: number, categoryId: number, asSecondary?: boolean) => Promise<void>;
 }
 
-export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCategory }) => {
-  const { summary, categories, dailySeries, trend, behavior } = report;
+export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCategory, onRecategorize }) => {
+  const { summary, categories, dailySeries, trend, behavior, descriptionInsights } = report;
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
   const [selectedDonutIdx, setSelectedDonutIdx] = useState<number | null>(null);
+  const [fixingTxId, setFixingTxId] = useState<number | null>(null);
 
   // 1. Burn-Down / Pace Curve SVG geometry
   const W = 560;
@@ -487,6 +489,153 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
           )}
         </section>
       </div>
+
+      {/* Chart 6: Analisa Keterangan & Audit Kesesuaian Kategori */}
+      {descriptionInsights && (
+        <div className="grid-2" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))' }}>
+          <section className="card">
+            <h2 className="section-title">Analisa Keterangan (Kata Kunci Teratas)</h2>
+            <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
+              Pola merchant & item yang paling sering muncul di keterangan spending-mu
+            </div>
+
+            {descriptionInsights.topKeywords.length === 0 ? (
+              <div style={{ fontSize: 13, color: 'var(--ink-3)' }}>
+                Belum cukup variasi keterangan bulan ini untuk dipetakan.
+              </div>
+            ) : (
+              <div className="stack-12" style={{ gap: 9 }}>
+                {descriptionInsights.topKeywords.slice(0, 7).map((kw) => (
+                  <div
+                    key={kw.keyword}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      padding: '8px 11px',
+                      borderRadius: 12,
+                      background: 'var(--surface-subtle)',
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 750, textTransform: 'capitalize' }}>
+                        {kw.keyword}{' '}
+                        <span className="num" style={{ fontSize: 11.5, color: 'var(--ink-3)', fontWeight: 650 }}>
+                          ({kw.count}x)
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
+                        Pos: {kw.categories.join(', ')}
+                        {kw.impulsiveCount > 0 ? ` · ${kw.impulsiveCount}x impulsif` : ''}
+                      </div>
+                    </div>
+                    <div className="num" style={{ fontWeight: 800, fontSize: 13.5, whiteSpace: 'nowrap' }}>
+                      {formatRp(kw.totalAmount, true)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {descriptionInsights.dualCategoryPairs.length > 0 && (
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                <div style={{ fontSize: 11.5, fontWeight: 800, color: 'var(--ink-3)', marginBottom: 8 }}>
+                  KOMBINASI 2 KATEGORI (DUAL-POS)
+                </div>
+                <div className="stack-12" style={{ gap: 6 }}>
+                  {descriptionInsights.dualCategoryPairs.map((p) => (
+                    <div key={p.pair} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+                      <span>
+                        <strong>{p.pair}</strong> ({p.count}x)
+                      </span>
+                      <span className="num" style={{ fontWeight: 750 }}>
+                        {formatRp(p.totalAmount, true)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+
+          <section className="card">
+            <h2 className="section-title">Audit Kesesuaian Kategori</h2>
+            <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
+              Otomatis cek apakah keterangan transaksimu sudah masuk pos yang tepat
+            </div>
+
+            {descriptionInsights.mismatchSuggestions.length === 0 ? (
+              <div style={{ padding: '14px 12px', borderRadius: 13, background: 'var(--safe-soft)', color: 'var(--safe)', fontSize: 13, fontWeight: 650 }}>
+                ✓ Semua keterangan transaksi bulan ini sudah cocok dengan pos kategorinya!
+              </div>
+            ) : (
+              <div className="stack-12" style={{ gap: 10 }}>
+                {descriptionInsights.mismatchSuggestions.map((m) => (
+                  <div
+                    key={m.txId}
+                    style={{
+                      padding: '11px 12px',
+                      borderRadius: 13,
+                      background: 'var(--surface-subtle)',
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                      <strong style={{ fontSize: 13.5 }}>{m.description}</strong>
+                      <span className="num" style={{ fontSize: 13, fontWeight: 800, whiteSpace: 'nowrap' }}>
+                        {formatRp(m.amount, true)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 3 }}>
+                      Saat ini: <strong>{m.currentCategoryName}</strong> → Saran:{' '}
+                      <strong style={{ color: 'var(--brand)' }}>{m.suggestedCategoryName}</strong>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2 }}>{m.reason}</div>
+                    {onRecategorize && (
+                      <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          style={{ minHeight: 30, fontSize: 12 }}
+                          disabled={fixingTxId === m.txId}
+                          onClick={async () => {
+                            setFixingTxId(m.txId);
+                            try {
+                              await onRecategorize(m.txId, m.suggestedCategoryId, false);
+                            } finally {
+                              setFixingTxId(null);
+                            }
+                          }}
+                        >
+                          Pindahkan ke {m.suggestedCategoryName}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ minHeight: 30, fontSize: 12 }}
+                          disabled={fixingTxId === m.txId}
+                          onClick={async () => {
+                            setFixingTxId(m.txId);
+                            try {
+                              await onRecategorize(m.txId, m.suggestedCategoryId, true);
+                            } finally {
+                              setFixingTxId(null);
+                            }
+                          }}
+                        >
+                          + Jadikan Pos ke-2
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 };

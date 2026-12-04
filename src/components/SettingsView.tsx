@@ -31,6 +31,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
   const [aiProvider, setAiProvider] = useState(settings.ai_provider);
   const [ollamaUrl, setOllamaUrl] = useState(settings.ollama_url);
   const [ollamaModel, setOllamaModel] = useState(settings.ollama_model);
+  const [ollamaVisionModel, setOllamaVisionModel] = useState(settings.ollama_vision_model || 'qwen2.5vl:7b');
   const [geminiKey, setGeminiKey] = useState('');
   const [geminiModel, setGeminiModel] = useState(settings.gemini_model);
   const [openaiKey, setOpenaiKey] = useState('');
@@ -119,6 +120,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
         ai_provider: aiProvider,
         ollama_url: ollamaUrl,
         ollama_model: ollamaModel,
+        ollama_vision_model: ollamaVisionModel,
         gemini_model: geminiModel,
         openai_base_url: openaiBase,
         openai_model: openaiModel,
@@ -269,7 +271,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
 
       {/* 2. Guardrails, Accounts & AI Provider Settings */}
       <section className="card">
-        <h2 className="section-title" style={{ marginBottom: 12 }}>Aturan Batasan & AI Coach</h2>
+        <h2 className="section-title" style={{ marginBottom: 12 }}>Aturan Batasan, AI Coach & Scan Struk</h2>
         <form onSubmit={handleSaveSettings} className="stack-12">
           <div className="grid-3">
             <div className="field">
@@ -321,29 +323,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
           </div>
 
           <div className="field">
-            <label className="field-label" htmlFor="set-ai">AI Coach Provider</label>
+            <label className="field-label" htmlFor="set-ai">AI Coach & Vision Scanner Provider</label>
             <select
               id="set-ai"
               className="select"
               value={aiProvider}
               onChange={(e) => setAiProvider(e.target.value as AppSettings['ai_provider'])}
             >
-              <option value="local">Local Behavioral Engine (Offline, Gratis, Instan)</option>
+              <option value="local">Local Engine + Apple Vision OCR di Mac mini (Offline, Gratis)</option>
               <option value="ollama">Ollama Local di Mac mini (100% Privat & Gratis)</option>
-              <option value="gemini">Google Gemini API (gemini-2.5-flash)</option>
+              <option value="gemini">Google Gemini API (gemini-2.5-flash · Vision + Coach terbaik)</option>
               <option value="openai">OpenAI / OpenAI-Compatible API</option>
             </select>
+            <div style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
+              {settings.native_ocr_available
+                ? '✓ Apple Vision Neural Engine OCR aktif otomatis di Mac mini sebagai mesin scan lokal.'
+                : '💡 Scan Struk menggunakan Vision LLM jika diset, dan otomatis memakai Apple Vision OCR saat berjalan di Mac mini.'}
+            </div>
           </div>
 
           {aiProvider === 'ollama' && (
-            <div className="grid-2">
-              <div className="field">
-                <label className="field-label">Ollama URL</label>
-                <input className="input" value={ollamaUrl} onChange={(e) => setOllamaUrl(e.target.value)} />
+            <div className="stack-12">
+              <div className="grid-2">
+                <div className="field">
+                  <label className="field-label">Ollama URL</label>
+                  <input className="input" value={ollamaUrl} onChange={(e) => setOllamaUrl(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label className="field-label">Ollama Text Model</label>
+                  <input className="input" value={ollamaModel} onChange={(e) => setOllamaModel(e.target.value)} placeholder="qwen2.5:7b" />
+                </div>
               </div>
               <div className="field">
-                <label className="field-label">Ollama Model</label>
-                <input className="input" value={ollamaModel} onChange={(e) => setOllamaModel(e.target.value)} placeholder="qwen2.5:7b" />
+                <label className="field-label">Ollama Vision Model (untuk Scan Struk)</label>
+                <input className="input" value={ollamaVisionModel} onChange={(e) => setOllamaVisionModel(e.target.value)} placeholder="qwen2.5vl:7b" />
               </div>
             </div>
           )}

@@ -16,6 +16,8 @@ import {
 } from './db.mjs';
 import { getMonthlyReport } from './analytics.mjs';
 import { buildLocalCoachSummary, generateAiReview, simulatePurchase } from './ai-coach.mjs';
+import { analyzeDescription } from './categorizer.mjs';
+import { scanReceipt } from './scanner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -47,7 +49,7 @@ export function createApp({ dbPath } = {}) {
   const { db, dbPath: resolvedDbPath } = initDatabase(dbPath);
   const app = express();
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '12mb' }));
 
   // In-memory session tokens for optional PIN unlock (valid while server runs)
   const validSessions = new Set();
@@ -59,6 +61,7 @@ export function createApp({ dbPath } = {}) {
       ai_provider: s.ai_provider,
       ollama_url: s.ollama_url,
       ollama_model: s.ollama_model,
+      ollama_vision_model: s.ollama_vision_model,
       gemini_api_key_set: Boolean(s.gemini_api_key),
       gemini_model: s.gemini_model,
       openai_api_key_set: Boolean(s.openai_api_key),
@@ -70,6 +73,7 @@ export function createApp({ dbPath } = {}) {
       has_pin: s.has_pin,
       quick_add_token: s.quick_add_token,
       impulse_triggers: IMPULSE_TRIGGERS,
+      native_ocr_available: process.platform === 'darwin',
     };
   }
 
@@ -326,7 +330,24 @@ export function createApp({ dbPath } = {}) {
     res.json({ ok: true, copiedFrom: prev, count: prevRows.length });
   });
 
-  // --- Transactions CRUD ---
+  // --- Transactions CRUD (supports Dual Category: Primary + Secondary Tag/Split) ---
+  const TX_SELECT_SQL = `
+    SELECT
+      t.*,
+      COALESCE(t.secondary_amount, 0) AS secondary_amount,
+      c.name AS category_name,
+      c.group_type,
+      c.color AS category_color,
+      c.icon AS category_icon,
+      sc.name AS secondary_category_name,
+      sc.group_type AS secondary_group_type,
+      sc.color AS secondary_category_color,
+      sc.icon AS secondary_category_icon
+    FROM transactions t
+    JOIN categories c ON c.id = t.category_id
+    LEFT JOIN categories sc ON sc.id = t.secondary_category_id
+  `;
+
   app.get('/api/transactions', (req, res) => {
     const { month, categoryId, group, impulsive, search, account } = req.query;
     const where = [];
@@ -337,12 +358,12 @@ export function createApp({ dbPath } = {}) {
       params.push(`${month}-%`);
     }
     if (categoryId) {
-      where.push('t.category_id = ?');
-      params.push(Number(categoryId));
+      where.push('(t.category_id = ? OR t.secondary_category_id = ?)');
+      params.push(Number(categoryId), Number(categoryId));
     }
     if (group === 'Needs' || group === 'Wants') {
-      where.push('c.group_type = ?');
-      params.push(group);
+      where.push('(c.group_type = ? OR sc.group_type = ?)');
+      params.push(group, group);
     }
     if (impulsive === '1' || impulsive === 'true') {
       where.push('t.is_impulsive = 1');
@@ -352,20 +373,15 @@ export function createApp({ dbPath } = {}) {
       params.push(String(account));
     }
     if (search && String(search).trim()) {
-      where.push('(LOWER(t.description) LIKE LOWER(?) OR LOWER(c.name) LIKE LOWER(?) OR LOWER(COALESCE(t.note, "")) LIKE LOWER(?))');
+      where.push(
+        '(LOWER(t.description) LIKE LOWER(?) OR LOWER(c.name) LIKE LOWER(?) OR LOWER(COALESCE(sc.name, "")) LIKE LOWER(?) OR LOWER(COALESCE(t.note, "")) LIKE LOWER(?))'
+      );
       const q = `%${String(search).trim()}%`;
-      params.push(q, q, q);
+      params.push(q, q, q, q);
     }
 
     const sql = `
-      SELECT
-        t.*,
-        c.name AS category_name,
-        c.group_type,
-        c.color AS category_color,
-        c.icon AS category_icon
-      FROM transactions t
-      JOIN categories c ON c.id = t.category_id
+      ${TX_SELECT_SQL}
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY t.date DESC, t.time DESC, t.id DESC
       LIMIT 500
@@ -375,7 +391,20 @@ export function createApp({ dbPath } = {}) {
   });
 
   app.post('/api/transactions', (req, res) => {
-    const { date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note } = req.body || {};
+    const {
+      date,
+      time,
+      description,
+      category_id,
+      secondary_category_id,
+      secondary_amount,
+      receipt_meta,
+      amount,
+      account,
+      is_impulsive,
+      impulse_trigger,
+      note,
+    } = req.body || {};
     const numAmt = Math.round(Number(amount));
     if (!numAmt || numAmt <= 0) return res.status(400).json({ error: 'Nominal harus lebih dari 0.' });
     if (!category_id) return res.status(400).json({ error: 'Pilih pos pengeluaran.' });
@@ -384,19 +413,40 @@ export function createApp({ dbPath } = {}) {
     const cat = db.prepare('SELECT id, name FROM categories WHERE id = ?').get(Number(category_id));
     if (!cat) return res.status(400).json({ error: 'Pos pengeluaran tidak ditemukan.' });
 
+    let secCatId = null;
+    let secAmt = 0;
+    if (secondary_category_id && Number(secondary_category_id) !== cat.id) {
+      const secCat = db.prepare('SELECT id FROM categories WHERE id = ?').get(Number(secondary_category_id));
+      if (secCat) {
+        secCatId = secCat.id;
+        secAmt = Math.min(Math.max(0, Math.round(Number(secondary_amount) || 0)), Math.max(0, numAmt - 1));
+      }
+    }
+
     const desc = String(description || '').trim() || cat.name;
     const txTime = /^\d{2}:\d{2}$/.test(time || '') ? time : new Date().toTimeString().slice(0, 5);
+    const receiptStr = receipt_meta
+      ? typeof receipt_meta === 'string'
+        ? receipt_meta
+        : JSON.stringify(receipt_meta)
+      : null;
 
     const info = db
       .prepare(`
-        INSERT INTO transactions (date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO transactions (
+          date, time, description, category_id, secondary_category_id, secondary_amount,
+          receipt_meta, amount, account, is_impulsive, impulse_trigger, note
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         date,
         txTime,
         desc,
         cat.id,
+        secCatId,
+        secAmt,
+        receiptStr,
         numAmt,
         String(account || 'BCA'),
         is_impulsive ? 1 : 0,
@@ -404,14 +454,7 @@ export function createApp({ dbPath } = {}) {
         note ? String(note).trim() : null
       );
 
-    const created = db
-      .prepare(`
-        SELECT t.*, c.name AS category_name, c.group_type, c.color AS category_color, c.icon AS category_icon
-        FROM transactions t JOIN categories c ON c.id = t.category_id
-        WHERE t.id = ?
-      `)
-      .get(Number(info.lastInsertRowid));
-
+    const created = db.prepare(`${TX_SELECT_SQL} WHERE t.id = ?`).get(Number(info.lastInsertRowid));
     res.status(201).json({ transaction: created });
   });
 
@@ -420,22 +463,60 @@ export function createApp({ dbPath } = {}) {
     const existing = db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
     if (!existing) return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
 
-    const { date, time, description, category_id, amount, account, is_impulsive, impulse_trigger, note } = req.body || {};
+    const {
+      date,
+      time,
+      description,
+      category_id,
+      secondary_category_id,
+      secondary_amount,
+      receipt_meta,
+      amount,
+      account,
+      is_impulsive,
+      impulse_trigger,
+      note,
+    } = req.body || {};
     const numAmt = amount !== undefined ? Math.round(Number(amount)) : existing.amount;
     if (!numAmt || numAmt <= 0) return res.status(400).json({ error: 'Nominal harus lebih dari 0.' });
 
+    const primaryCatId = category_id ? Number(category_id) : existing.category_id;
+    let secCatId = existing.secondary_category_id ?? null;
+    if (secondary_category_id !== undefined) {
+      if (secondary_category_id === null || secondary_category_id === '' || Number(secondary_category_id) === primaryCatId) {
+        secCatId = null;
+      } else {
+        const secCat = db.prepare('SELECT id FROM categories WHERE id = ?').get(Number(secondary_category_id));
+        secCatId = secCat ? secCat.id : null;
+      }
+    }
+    const rawSecAmt = secondary_amount !== undefined ? Number(secondary_amount) : Number(existing.secondary_amount || 0);
+    const secAmt = secCatId ? Math.min(Math.max(0, Math.round(rawSecAmt || 0)), Math.max(0, numAmt - 1)) : 0;
+
     const impFlag = is_impulsive !== undefined ? (is_impulsive ? 1 : 0) : existing.is_impulsive;
+    const receiptStr =
+      receipt_meta !== undefined
+        ? receipt_meta
+          ? typeof receipt_meta === 'string'
+            ? receipt_meta
+            : JSON.stringify(receipt_meta)
+          : null
+        : existing.receipt_meta;
 
     db.prepare(`
       UPDATE transactions
-      SET date = ?, time = ?, description = ?, category_id = ?, amount = ?, account = ?,
+      SET date = ?, time = ?, description = ?, category_id = ?, secondary_category_id = ?,
+          secondary_amount = ?, receipt_meta = ?, amount = ?, account = ?,
           is_impulsive = ?, impulse_trigger = ?, note = ?
       WHERE id = ?
     `).run(
       /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : existing.date,
       /^\d{2}:\d{2}$/.test(time || '') ? time : existing.time,
       description !== undefined ? String(description).trim() || existing.description : existing.description,
-      category_id ? Number(category_id) : existing.category_id,
+      primaryCatId,
+      secCatId,
+      secAmt,
+      receiptStr,
       numAmt,
       account !== undefined ? String(account) : existing.account,
       impFlag,
@@ -444,14 +525,7 @@ export function createApp({ dbPath } = {}) {
       id
     );
 
-    const updated = db
-      .prepare(`
-        SELECT t.*, c.name AS category_name, c.group_type, c.color AS category_color, c.icon AS category_icon
-        FROM transactions t JOIN categories c ON c.id = t.category_id
-        WHERE t.id = ?
-      `)
-      .get(id);
-
+    const updated = db.prepare(`${TX_SELECT_SQL} WHERE t.id = ?`).get(id);
     res.json({ transaction: updated });
   });
 
@@ -460,6 +534,32 @@ export function createApp({ dbPath } = {}) {
     const info = db.prepare('DELETE FROM transactions WHERE id = ?').run(id);
     if (info.changes === 0) return res.status(404).json({ error: 'Transaksi tidak ditemukan.' });
     res.json({ ok: true, deletedId: id });
+  });
+
+  // --- Smart Description Categorizer & Receipt/QRIS Photo Scanner ---
+  app.post('/api/categorize', (req, res) => {
+    const { description, amount, time } = req.body || {};
+    const s = getSettings(db);
+    const result = analyzeDescription(db, {
+      description: String(description || ''),
+      amount: Number(amount) || 0,
+      time: String(time || ''),
+      accounts: s.accounts,
+    });
+    res.json(result);
+  });
+
+  app.post('/api/scan-receipt', async (req, res) => {
+    try {
+      const { imageBase64, mimeType, rawText } = req.body || {};
+      if (!imageBase64 && !rawText) {
+        return res.status(400).json({ error: 'Kirim foto struk (imageBase64) atau teks struk (rawText).' });
+      }
+      const result = await scanReceipt(db, { imageBase64, mimeType, rawText });
+      res.json(result);
+    } catch (err) {
+      res.status(422).json({ error: err.message || 'Gagal membaca struk.' });
+    }
   });
 
   // --- AI Coach & Pre-Purchase Simulator ---
@@ -514,6 +614,7 @@ export function createApp({ dbPath } = {}) {
       'ai_provider',
       'ollama_url',
       'ollama_model',
+      'ollama_vision_model',
       'gemini_model',
       'openai_base_url',
       'openai_model',

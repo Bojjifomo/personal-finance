@@ -262,6 +262,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <div className="tx-desc">{tx.description}</div>
                   <div className="tx-meta">
                     <span>{tx.category_name}</span>
+                    {tx.secondary_category_name && (
+                      <span className="cat-pill-mini">+ {tx.secondary_category_name}</span>
+                    )}
                     <span>·</span>
                     <span>{formatDateHeading(tx.date)}</span>
                     <span>·</span>

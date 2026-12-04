@@ -117,6 +117,19 @@ export function initDatabase(dbPath) {
     );
   `);
 
+  // Safe idempotent migrations for existing Mac mini SQLite databases (zero data loss)
+  const txCols = new Set(db.prepare('PRAGMA table_info(transactions)').all().map((r) => r.name));
+  if (!txCols.has('secondary_category_id')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN secondary_category_id INTEGER REFERENCES categories(id)');
+  }
+  if (!txCols.has('secondary_amount')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN secondary_amount INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!txCols.has('receipt_meta')) {
+    db.exec('ALTER TABLE transactions ADD COLUMN receipt_meta TEXT');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_tx_sec_cat ON transactions(secondary_category_id)');
+
   // Seed default categories if table is empty
   const catCount = db.prepare('SELECT COUNT(*) as c FROM categories').get().c;
   if (catCount === 0) {
@@ -136,6 +149,7 @@ export function initDatabase(dbPath) {
     ai_provider: process.env.AI_PROVIDER || 'local',
     ollama_url: process.env.OLLAMA_URL || 'http://127.0.0.1:11434',
     ollama_model: process.env.OLLAMA_MODEL || 'qwen2.5:7b',
+    ollama_vision_model: process.env.OLLAMA_VISION_MODEL || 'qwen2.5vl:7b',
     gemini_api_key: process.env.GEMINI_API_KEY || '',
     gemini_model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
     openai_api_key: process.env.OPENAI_API_KEY || '',
@@ -181,6 +195,7 @@ export function getSettings(db) {
     ai_provider: map.ai_provider || 'local',
     ollama_url: map.ollama_url || 'http://127.0.0.1:11434',
     ollama_model: map.ollama_model || 'qwen2.5:7b',
+    ollama_vision_model: map.ollama_vision_model || 'qwen2.5vl:7b',
     gemini_api_key: map.gemini_api_key || '',
     gemini_model: map.gemini_model || 'gemini-2.5-flash',
     openai_api_key: map.openai_api_key || '',

@@ -1,4 +1,12 @@
-import type { AiCoachReview, AppSettings, MonthlyReport, SimulationResult, Transaction } from './types';
+import type {
+  AiCoachReview,
+  AppSettings,
+  CategorizeResult,
+  MonthlyReport,
+  ReceiptScanResult,
+  SimulationResult,
+  Transaction,
+} from './types';
 
 const SESSION_KEY = 'saku_session_token';
 
@@ -61,6 +69,9 @@ export const api = {
     time?: string;
     description: string;
     category_id: number;
+    secondary_category_id?: number | null;
+    secondary_amount?: number;
+    receipt_meta?: Record<string, unknown> | string | null;
     amount: number;
     account: string;
     is_impulsive: boolean;
@@ -68,6 +79,18 @@ export const api = {
     note?: string | null;
   }) =>
     request<{ transaction: Transaction }>('/api/transactions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  categorizeDescription: (payload: { description: string; amount?: number; time?: string }) =>
+    request<CategorizeResult>('/api/categorize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  scanReceipt: (payload: { imageBase64?: string; mimeType?: string; rawText?: string }) =>
+    request<ReceiptScanResult>('/api/scan-receipt', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

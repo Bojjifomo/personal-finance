@@ -197,6 +197,12 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                       <div className="tx-desc">{tx.description}</div>
                       <div className="tx-meta">
                         <span>{tx.category_name}</span>
+                        {tx.secondary_category_name && (
+                          <span className="cat-pill-mini">
+                            + {tx.secondary_category_name}
+                            {(tx.secondary_amount || 0) > 0 ? ` (${formatRp(tx.secondary_amount || 0, true)})` : ''}
+                          </span>
+                        )}
                         <span>·</span>
                         <span>{tx.account}</span>
                         {tx.time && (
@@ -204,6 +210,11 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                             <span>·</span>
                             <span className="num">{tx.time}</span>
                           </>
+                        )}
+                        {tx.receipt_meta && (
+                          <span className="cat-pill-mini" style={{ background: 'var(--brand-soft)', color: 'var(--brand-ink)' }}>
+                            Struk
+                          </span>
                         )}
                         {tx.is_impulsive === 1 && (
                           <span className="pill pill-wants" style={{ padding: '1px 7px', fontSize: 11 }}>

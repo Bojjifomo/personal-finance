@@ -166,3 +166,83 @@ test('Saku API end-to-end: health, default pos categories, transactions CRUD, an
     await srv.close();
   }
 });
+
+test('Saku v2: dual-category split & tag, live description categorizer, receipt scan & mismatch audit', async () => {
+  const srv = await startTestServer();
+  try {
+    const r0 = await req(srv.baseUrl, '/api/report?month=2026-12');
+    const foodCat = r0.json.categories.find((c) => c.name === 'Food');
+    const coffeeCat = r0.json.categories.find((c) => c.name === 'Coffee & Nongkrong');
+    const shopCat = r0.json.categories.find((c) => c.name === 'Shopping');
+
+    // 1. Live description categorization with dual-category detection
+    const catRes = await req(srv.baseUrl, '/api/categorize', {
+      method: 'POST',
+      body: JSON.stringify({ description: 'Makan siang nasi padang & es kopi susu Fore', amount: 110000 }),
+    });
+    assert.equal(catRes.status, 200);
+    assert.ok(catRes.json.primary && catRes.json.secondary, 'Should detect both Food and Coffee & Nongkrong');
+
+    // 2. Receipt scan from OCR text
+    const scanRes = await req(srv.baseUrl, '/api/scan-receipt', {
+      method: 'POST',
+      body: JSON.stringify({
+        rawText: 'm-BCA\nQRIS\nMerchant: KOPI KENANGAN\n04 Des 2026 16:20\nTotal Bayar\nRp 55.000',
+      }),
+    });
+    assert.equal(scanRes.status, 200);
+    assert.equal(scanRes.json.amount, 55000);
+    assert.equal(scanRes.json.date, '2026-12-04');
+    assert.equal(scanRes.json.primary_category_id, coffeeCat.id);
+
+    // 3. Create dual-category SPLIT transaction: Rp 100k = Rp 60k Food (Needs) + Rp 40k Coffee (Wants)
+    const splitTx = await req(srv.baseUrl, '/api/transactions', {
+      method: 'POST',
+      body: JSON.stringify({
+        date: '2026-12-02',
+        time: '13:00',
+        description: 'Makan siang & es kopi susu',
+        category_id: foodCat.id,
+        secondary_category_id: coffeeCat.id,
+        secondary_amount: 40000,
+        amount: 100000,
+        account: 'QRIS / GoPay',
+        is_impulsive: false,
+      }),
+    });
+    assert.equal(splitTx.status, 201);
+
+    // 4. Create intentionally misclassified transaction to test Description Audit
+    await req(srv.baseUrl, '/api/transactions', {
+      method: 'POST',
+      body: JSON.stringify({
+        date: '2026-12-03',
+        time: '22:30',
+        description: 'Checkout flash sale sepatu Nike Shopee',
+        category_id: foodCat.id, // intentionally wrong pos!
+        amount: 350000,
+        account: 'Kartu Kredit',
+        is_impulsive: true,
+        impulse_trigger: 'Promo / Diskon',
+      }),
+    });
+
+    const r1 = await req(srv.baseUrl, '/api/report?month=2026-12');
+    // Verify ZERO double-counting: totalSpent must equal 100k + 350k = 450k
+    assert.equal(r1.json.summary.totalSpent, 450000);
+    // Needs = 60k (Food split) + 350k (currently in Food) = 410k; Wants = 40k (Coffee split)
+    assert.equal(r1.json.summary.needsSpent, 410000);
+    assert.equal(r1.json.summary.wantsSpent, 40000);
+    // Verify filtering transactions by secondary category finds the split tx
+    const coffeeTxs = await req(srv.baseUrl, `/api/transactions?month=2026-12&categoryId=${coffeeCat.id}`);
+    assert.equal(coffeeTxs.json.transactions.length, 1);
+    assert.equal(coffeeTxs.json.transactions[0].secondary_category_id, coffeeCat.id);
+    // Verify Description Audit flags the Shopee/Nike tx as belonging to Shopping!
+    const mismatch = r1.json.descriptionInsights.mismatchSuggestions.find(
+      (m) => m.suggestedCategoryId === shopCat.id
+    );
+    assert.ok(mismatch, 'Description auditor must flag Shopee/Nike transaction placed under Food');
+  } finally {
+    await srv.close();
+  }
+});

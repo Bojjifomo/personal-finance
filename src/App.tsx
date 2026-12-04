@@ -99,6 +99,9 @@ export function App() {
     time: string;
     description: string;
     category_id: number;
+    secondary_category_id: number | null;
+    secondary_amount: number;
+    receipt_meta: Record<string, unknown> | string | null;
     amount: number;
     account: string;
     is_impulsive: boolean;
@@ -115,6 +118,15 @@ export function App() {
     // Switch to the transaction's month if user logged for another month
     const txMonth = payload.date.slice(0, 7);
     if (txMonth !== monthKey) setMonthKey(txMonth);
+    bumpRefresh();
+  };
+
+  const handleRecategorize = async (txId: number, targetCategoryId: number, asSecondary = false) => {
+    await api.updateTransaction(
+      txId,
+      asSecondary ? { secondary_category_id: targetCategoryId } : { category_id: targetCategoryId }
+    );
+    showToast(asSecondary ? 'Pos ke-2 ditambahkan!' : 'Kategori transaksi diperbarui!');
     bumpRefresh();
   };
 
@@ -299,7 +311,11 @@ export function App() {
             )}
 
             {tab === 'analytics' && (
-              <AnalyticsView report={report} onSelectCategory={handleSelectCategory} />
+              <AnalyticsView
+                report={report}
+                onSelectCategory={handleSelectCategory}
+                onRecategorize={handleRecategorize}
+              />
             )}
 
             {tab === 'coach' && (

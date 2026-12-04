@@ -1,4 +1,5 @@
 import { ensureMonthBudgets, getMonthKey, getSettings, prevMonthKey } from './db.mjs';
+import { auditDescriptionCategories } from './categorizer.mjs';
 
 const ID_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 const ID_MONTHS_FULL = [
@@ -88,24 +89,30 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
     ORDER BY c.group_type ASC, c.sort_order ASC, c.id ASC
   `).all(monthKey);
 
-  // Transactions for this month
+  // Transactions for this month (with optional secondary dual-category join)
   const startDate = `${monthKey}-01`;
   const endDate = `${monthKey}-${String(totalDays).padStart(2, '0')}`;
   const txRows = db.prepare(`
     SELECT
       t.id, t.date, t.time, t.description, t.category_id, t.amount,
-      t.account, t.is_impulsive, t.impulse_trigger, t.note, t.created_at,
-      c.name AS category_name, c.group_type, c.color AS category_color, c.icon AS category_icon
+      t.secondary_category_id, COALESCE(t.secondary_amount, 0) AS secondary_amount,
+      t.receipt_meta, t.account, t.is_impulsive, t.impulse_trigger, t.note, t.created_at,
+      c.name AS category_name, c.group_type, c.color AS category_color, c.icon AS category_icon,
+      sc.name AS secondary_category_name, sc.group_type AS secondary_group_type,
+      sc.color AS secondary_category_color, sc.icon AS secondary_category_icon
     FROM transactions t
     JOIN categories c ON c.id = t.category_id
+    LEFT JOIN categories sc ON sc.id = t.secondary_category_id
     WHERE t.date >= ? AND t.date <= ?
     ORDER BY t.date DESC, t.time DESC, t.id DESC
   `).all(startDate, endDate);
 
-  // Aggregate by category
+  // Aggregate by category (supports both Dual-Tag and Split Budget without double-counting)
   const spentByCat = new Map();
   const countByCat = new Map();
   const impulsiveByCat = new Map();
+  const secondaryTagAmountByCat = new Map();
+  const secondaryTagCountByCat = new Map();
 
   let totalSpent = 0;
   let needsSpent = 0;
@@ -143,17 +150,45 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
 
   for (const tx of txRows) {
     const amt = Number(tx.amount) || 0;
+    const hasSecondary = Boolean(tx.secondary_category_id && tx.secondary_category_id !== tx.category_id);
+    const secAmt = hasSecondary ? Math.min(Math.max(0, Number(tx.secondary_amount) || 0), amt) : 0;
+    const primaryAmt = amt - secAmt;
+
     totalSpent += amt;
-    spentByCat.set(tx.category_id, (spentByCat.get(tx.category_id) || 0) + amt);
+    spentByCat.set(tx.category_id, (spentByCat.get(tx.category_id) || 0) + primaryAmt);
     countByCat.set(tx.category_id, (countByCat.get(tx.category_id) || 0) + 1);
 
-    if (tx.group_type === 'Needs') needsSpent += amt;
-    else wantsSpent += amt;
+    if (hasSecondary && secAmt > 0) {
+      // Split Budget mode: secondary category gets its exact split share (zero double-counting!)
+      spentByCat.set(tx.secondary_category_id, (spentByCat.get(tx.secondary_category_id) || 0) + secAmt);
+      countByCat.set(tx.secondary_category_id, (countByCat.get(tx.secondary_category_id) || 0) + 1);
+    } else if (hasSecondary) {
+      // Dual-Tag mode: 100% stays in primary budget, tracked as secondary cross-tag
+      secondaryTagAmountByCat.set(
+        tx.secondary_category_id,
+        (secondaryTagAmountByCat.get(tx.secondary_category_id) || 0) + amt
+      );
+      secondaryTagCountByCat.set(
+        tx.secondary_category_id,
+        (secondaryTagCountByCat.get(tx.secondary_category_id) || 0) + 1
+      );
+    }
+
+    if (tx.group_type === 'Needs') needsSpent += primaryAmt;
+    else wantsSpent += primaryAmt;
+
+    if (hasSecondary && secAmt > 0) {
+      if (tx.secondary_group_type === 'Needs') needsSpent += secAmt;
+      else wantsSpent += secAmt;
+    }
 
     if (tx.is_impulsive) {
       impulsiveTotal += amt;
       impulsiveCount += 1;
-      impulsiveByCat.set(tx.category_id, (impulsiveByCat.get(tx.category_id) || 0) + amt);
+      impulsiveByCat.set(tx.category_id, (impulsiveByCat.get(tx.category_id) || 0) + primaryAmt);
+      if (hasSecondary && secAmt > 0) {
+        impulsiveByCat.set(tx.secondary_category_id, (impulsiveByCat.get(tx.secondary_category_id) || 0) + secAmt);
+      }
       const trig = tx.impulse_trigger || 'Tanpa Tag';
       const entry = triggerMap.get(trig) || { trigger: trig, amount: 0, count: 0 };
       entry.amount += amt;
@@ -237,9 +272,13 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
       status,
       txCount: countByCat.get(c.id) || 0,
       impulsiveSpent: impulsiveByCat.get(c.id) || 0,
+      secondaryTaggedAmount: secondaryTagAmountByCat.get(c.id) || 0,
+      secondaryTaggedCount: secondaryTagCountByCat.get(c.id) || 0,
       dailySafe: remaining > 0 ? Math.floor(remaining / remainingDays) : 0,
     };
   });
+
+  const descriptionInsights = auditDescriptionCategories(db, txRows, categories);
 
   const totalBudget = settings.monthly_spending_cap > 0 ? settings.monthly_spending_cap : totalAllocatedSum;
   const remainingBudget = totalBudget - totalSpent;
@@ -400,6 +439,7 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
       weekdayTotal,
       weekendShare: totalSpent > 0 ? Math.round((weekendTotal / totalSpent) * 1000) / 10 : 0,
     },
+    descriptionInsights,
     recentTransactions: txRows.slice(0, 8),
   };
 }
