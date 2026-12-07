@@ -16,6 +16,7 @@
     "test": "node --no-warnings=ExperimentalWarning --test tests/api.test.mjs",
     "eval": "node --no-warnings=ExperimentalWarning tests/categorizer-eval.mjs",
     "saku": "node --no-warnings=ExperimentalWarning scripts/saku-cli.mjs",
+    "export:fund": "node --no-warnings=ExperimentalWarning scripts/export-fund-summary.mjs",
     "import:csv": "node --no-warnings=ExperimentalWarning scripts/import-gsheet-csv.mjs",
     "macmini:setup": "bash scripts/macmini-setup.sh",
     "macmini:status": "bash scripts/macmini-status.sh",
