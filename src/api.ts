@@ -1,4 +1,5 @@
 import type {
+  BankImport, Decision, Exclusions, MerchantRule, StatementCounts, StatementDetail, StatementItem, StatementLane,
   AiCoachReview,
   AppSettings,
   CategorizeResult,
@@ -178,4 +179,39 @@ export const api = {
     request<{ ok: boolean; deletedTransactions: number }>('/api/demo/clear', {
       method: 'POST',
     }),
+};
+
+function statement<T>(path: string, method = 'GET', payload?: unknown) {
+  const binary = payload instanceof File;
+  return request<T>(`/api/statements/${path}`, {
+    method,
+    cache: 'no-store',
+    headers: binary ? { 'Content-Type': 'application/octet-stream' } : {},
+    body: binary ? payload : JSON.stringify(payload),
+  });
+}
+
+type ImportResult = { import: BankImport; duplicate: boolean };
+export const statements = {
+  imports: () => statement<{ imports: BankImport[] }>('imports'),
+  upload: (file: File) => statement<ImportResult>('import', 'POST', file),
+  retry: (id: number, action: 'unlock' | 'period', payload: {
+    password?: string; period?: string; data?: string;
+  }) => statement<ImportResult>(`imports/${id}/${action}`, 'POST', payload),
+  list: (status: StatementLane | 'counts') =>
+    statement<{ items: StatementItem[]; counts: StatementCounts }>(`items?status=${status}`),
+  detail: (id: number) => statement<StatementDetail>(`items/${id}`),
+  save: ({ id, ...payload }: Decision) =>
+    statement<{ item: StatementItem }>(`items/${id}`, 'PATCH', payload),
+  commit: (items: Decision[], bulk = false) =>
+    statement<{ committed: number }>(bulk ? 'approve-ready' : 'commit', 'POST', { items }),
+  ignore: (id: number, version: number, remember: boolean) =>
+    statement(`items/${id}/ignore`, 'POST', { version, remember }),
+  rules: () => statement<{ rules: MerchantRule[] }>('rules'),
+  updateRule: (id: number, category_id: number | null) =>
+    statement(`rules/${id}`, 'PUT', { action: category_id ? 'assign_category' : 'auto_ignore', category_id }),
+  removeRule: (id: number) => statement(`rules/${id}`, 'DELETE'),
+  inbox: () => statement<{ enabled: boolean; error?: string }>('inbox'),
+  exclusions: () => statement<Exclusions>('exclusions'),
+  updateExclusions: (data: Exclusions) => statement('exclusions', 'PUT', data),
 };

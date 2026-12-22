@@ -144,6 +144,23 @@ export interface TrendPoint {
 }
 
 export interface MonthlyReport {
+  forecast: {
+    projectedMonthEndIdr: number;
+    daysUntilPayday: number;
+    remainingBudgetIdr: number;
+    safeDailyUntilPaydayIdr: number | null;
+    projectedOverrunIdr: number;
+  };
+  recurring: Array<{
+    merchantKey: string;
+    merchantName: string;
+    account: 'BCA' | 'Kartu Kredit';
+    typicalAmountIdr: number;
+    monthsObserved: number;
+    lastDate: string;
+    expectedNextDate: string;
+    confidence: number;
+  }>;
   monthKey: string;
   monthLabel: string;
   year: number;
@@ -261,4 +278,69 @@ export interface AppSettings {
   quick_add_token: string;
   impulse_triggers: string[];
   native_ocr_available?: boolean;
+}
+
+export type StatementSource = 'bca_cc' | 'bca_debit';
+export type StatementLane = 'auto_ready' | 'needs_review' | 'ignored' | 'committed';
+export type StatementCounts = Record<StatementLane, number>;
+
+export interface BankImport {
+  id: number;
+  source_type: StatementSource | null;
+  origin: 'upload' | 'inbox';
+  period_start: string | null;
+  period_end: string | null;
+  status: 'needs_password' | 'needs_period' | 'staged' | 'failed';
+  error_code: string | null;
+  duplicate_count: number;
+}
+
+export interface StatementItem {
+  id: number;
+  version: number;
+  import_id: number;
+  tx_date: string;
+  posted_date: string | null;
+  source_type: StatementSource;
+  account: string;
+  merchant_key: string;
+  amount: number;
+  status: StatementLane;
+  confidence: number;
+  reasons: string[];
+  category_id: number | null;
+  secondary_category_id: number | null;
+  secondary_amount: number;
+  is_impulsive: number;
+  impulse_trigger: string | null;
+  transaction_id: number | null;
+}
+
+export interface StatementDetail {
+  item: StatementItem & { raw_desc: string };
+  candidates: Pick<Transaction, 'id' | 'date' | 'description' | 'amount' | 'account'>[];
+}
+
+export type Decision = Pick<StatementItem, 'id' | 'version'> & {
+  category_id?: number;
+  secondary_category_id?: number | null;
+  secondary_amount?: number;
+  is_impulsive?: boolean;
+  impulse_trigger?: string | null;
+  remember?: boolean;
+  confirm_duplicate?: boolean;
+};
+
+export interface MerchantRule {
+  id: number;
+  merchant_key: string;
+  source_type: StatementSource;
+  action: 'auto_ignore' | 'assign_category';
+  category_id: number | null;
+}
+
+export interface Exclusions {
+  keywords: string[];
+  aliases: string[];
+  threshold: number;
 }

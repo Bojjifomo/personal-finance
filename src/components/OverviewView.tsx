@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
-import type { CategoryReport, MonthlyReport, Transaction } from '../types';
+import type { CategoryReport, MonthlyReport, StatementCounts, Transaction } from '../types';
 import { formatDateHeading, formatRp } from '../utils/format';
-import { CategoryIcon, IconFlame, IconPlus, IconSpark } from './Icons';
+import { CategoryIcon, IconFlame, IconPlus, IconSpark, IconStatement, IconChevronRight } from './Icons';
 
 interface OverviewViewProps {
   report: MonthlyReport;
+  counts?: StatementCounts;
+  onStatements: () => void;
   onQuickAdd: (categoryId?: number) => void;
   onSelectCategory: (categoryId: number) => void;
   onEditTx: (tx: Transaction) => void;
@@ -17,6 +19,8 @@ interface OverviewViewProps {
 export const OverviewView: React.FC<OverviewViewProps> = ({
   report,
   onQuickAdd,
+  counts,
+  onStatements,
   onSelectCategory,
   onEditTx,
   onGoAnalytics,
@@ -158,6 +162,37 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </section>
 
+      <button type="button" className="card card-sm statement-pending" onClick={onStatements}>
+        <IconStatement size={24} />
+        <span>
+          <strong>Statement BCA · Revised</strong>
+          <span>{counts && counts.needs_review + counts.auto_ready > 0
+            ? `${counts.needs_review} perlu diperiksa · ${counts.auto_ready} siap disetujui`
+            : 'Impor mutasi debit atau tagihan kartu kredit'}</span>
+        </span>
+        <IconChevronRight />
+      </button>
+
+      {report.isCurrentMonth && (
+        <section className="card stack-12">
+          <h2 className="section-title">Laju pengeluaran</h2>
+          <div className="grid-2">
+            <div>
+              <div className="section-meta">Proyeksi akhir bulan</div>
+              <strong className="num">{formatRp(report.forecast.projectedMonthEndIdr)}</strong>
+            </div>
+            <div>
+              <div className="section-meta">Aman per hari hingga gajian</div>
+              <strong className="num">{report.forecast.safeDailyUntilPaydayIdr === null
+                ? 'Hari ini gajian!' : formatRp(report.forecast.safeDailyUntilPaydayIdr)}</strong>
+            </div>
+          </div>
+          {report.forecast.projectedOverrunIdr > 0 && (
+            <span className="pill pill-warn">Berpotensi melebihi batas {formatRp(report.forecast.projectedOverrunIdr)}</span>
+          )}
+        </section>
+      )}
+
       {/* Empty State Onboarding Banner (when user has 0 transactions yet) */}
       {summary.txCount === 0 && (
         <section className="card empty-card">
@@ -184,12 +219,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       {summary.txCount > 0 && (
         <div className="grid-2">
           <button type="button" className="card card-sm" style={{ textAlign: 'left' }} onClick={onGoAnalytics}>
-            <div style={{ fontSize: 12, color: 'var(--ink-3)', fontWeight: 700 }}>Proyeksi Akhir Bulan</div>
+            <div style={{ fontSize: 12, color: 'var(--ink-3)', fontWeight: 700 }}>Pengeluaran Berulang</div>
             <div className="num" style={{ fontSize: 17, fontWeight: 800, marginTop: 2 }}>
-              {formatRp(summary.projectedMonthTotal, true)}
+              {formatRp(report.recurring.reduce((sum, charge) => sum + charge.typicalAmountIdr, 0), true)}
             </div>
             <div style={{ fontSize: 12, color: 'var(--brand)', fontWeight: 700, marginTop: 4 }}>
-              Lihat grafik burn-down →
+              Lihat analitik →
             </div>
           </button>
 
@@ -215,7 +250,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 key={g}
                 type="button"
                 className={`chip ${groupFilter === g ? 'active' : ''}`}
-                style={{ minHeight: 30, padding: '0 11px', fontSize: 12 }}
+                style={{ minHeight: 44, padding: '0 11px', fontSize: 12 }}
                 onClick={() => setGroupFilter(g)}
               >
                 {g === 'ALL' ? 'Semua' : g}

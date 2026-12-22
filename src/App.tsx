@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { api } from './api';
-import type { AppSettings, MonthlyReport, Transaction } from './types';
+import { StatementsView } from './components/StatementsView';
+import { api, statements } from './api';
+import type { AppSettings, MonthlyReport, StatementCounts, Transaction } from './types';
 import { getCurrentMonthKey, shiftMonthKey } from './utils/format';
 import { OverviewView } from './components/OverviewView';
 import { LedgerView } from './components/LedgerView';
@@ -13,6 +14,7 @@ import {
   IconChart,
   IconChevronLeft,
   IconChevronRight,
+  IconStatement,
   IconHome,
   IconList,
   IconPlus,
@@ -20,7 +22,7 @@ import {
   IconSpark,
 } from './components/Icons';
 
-type TabKey = 'overview' | 'ledger' | 'analytics' | 'coach' | 'settings';
+type TabKey = 'statements' | 'overview' | 'ledger' | 'analytics' | 'coach' | 'settings';
 
 export function App() {
   const [unlocked, setUnlocked] = useState<boolean | null>(null);
@@ -80,6 +82,35 @@ export function App() {
   }, [loadData, refreshSignal]);
 
   const bumpRefresh = useCallback(() => setRefreshSignal((n) => n + 1), []);
+
+  const [counts, setCounts] = useState<StatementCounts>();
+  useEffect(() => {
+    if (!unlocked) return;
+    let active = true;
+    const refresh = async () => {
+      if (document.hidden) return;
+      try {
+        const result = await statements.list('counts');
+        if (active) setCounts(result.counts);
+      } catch (err) {
+        if (!active) return;
+        setCounts(undefined);
+        if ((err as { status?: number }).status === 401) setUnlocked(false);
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 15000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [unlocked, refreshSignal]);
+
+  useEffect(() => { window.scrollTo(0, 0); }, [tab]);
+
+  const lock = useCallback(() => setUnlocked(false), []);
 
   const openQuickAdd = (categoryId?: number) => {
     setEditingTx(null);
@@ -202,6 +233,12 @@ export function App() {
           </button>
         ))}
 
+        <button type="button" className={`rail-nav-btn ${tab === 'statements' ? 'active' : ''}`}
+          onClick={() => setTab('statements')}>
+          <IconStatement /> Statement BCA
+          <span className="statement-count">{counts?.needs_review ?? '–'}</span>
+        </button>
+
         <button
           type="button"
           className={`rail-nav-btn ${tab === 'settings' ? 'active' : ''}`}
@@ -233,6 +270,7 @@ export function App() {
             <div>
               <h1 className="brand-title" style={{ margin: 0 }}>
                 {tab === 'overview' && 'Ringkasan'}
+                {tab === 'statements' && 'Statement BCA'}
                 {tab === 'ledger' && 'Catatan Spending'}
                 {tab === 'analytics' && 'Analitik'}
                 {tab === 'coach' && 'AI Coach'}
@@ -241,6 +279,11 @@ export function App() {
             </div>
           </div>
 
+          <button type="button" className="statement-pill" onClick={() => setTab('statements')}
+            aria-label={`Statement BCA, ${counts?.needs_review ?? '–'} perlu diperiksa`}>
+            <IconStatement size={18} /> Statement BCA
+            <span className="statement-count" aria-live="polite">{counts?.needs_review ?? '–'}</span>
+          </button>
           <div className="header-controls">
             <div className="month-switcher" aria-label="Pilih bulan">
               <button
@@ -282,10 +325,25 @@ export function App() {
           </div>
         ) : (
           <>
+            {tab === 'statements' && (
+              <StatementsView
+                categories={report.categories}
+                triggers={settings.impulse_triggers}
+                onUpdated={(message, month) => {
+                  if (month) setMonthKey(month);
+                  showToast(message);
+                  bumpRefresh();
+                }}
+                onLocked={lock}
+              />
+            )}
+
             {tab === 'overview' && (
               <OverviewView
                 report={report}
                 onQuickAdd={openQuickAdd}
+                counts={counts}
+                onStatements={() => setTab('statements')}
                 onSelectCategory={handleSelectCategory}
                 onEditTx={openEditTx}
                 onGoAnalytics={() => setTab('analytics')}

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { api } from '../api';
-import type { AppSettings, MonthlyReport } from '../types';
+import { api, statements } from '../api';
+import type { AppSettings, MonthlyReport, MerchantRule, Exclusions } from '../types';
 import { formatInputDots, formatRp, isStandalonePwa, parseDigits } from '../utils/format';
 import { IconCheck, IconLock, IconPlus, IconSmartphone, IconSpark, IconTrash } from './Icons';
 
@@ -146,6 +146,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
 
   return (
     <div className="stack-16">
+      <StatementSettings report={report} />
       {/* 1. Monthly Budget Allocation per Pos */}
       <section className="card stack-12">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -494,3 +495,97 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
     </div>
   );
 };
+
+function StatementSettings({ report }: { report: MonthlyReport }) {
+  const [rules, setRules] = useState<MerchantRule[]>([]);
+  const [inbox, setInbox] = useState('');
+  const [config, setConfig] = useState<Exclusions>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([statements.rules(), statements.inbox(), statements.exclusions()])
+      .then(([data, status, filters]) => {
+        if (!active) return;
+        setRules(data.rules);
+        setInbox(status.error ? 'Periksa izin dan lokasi folder' : status.enabled ? 'Aktif' : 'Nonaktif');
+        setConfig(filters);
+      }).catch(() => { if (active) setMessage('Pengaturan statement tidak dapat dimuat.'); });
+    return () => { active = false; };
+  }, []);
+
+  async function update(task: () => Promise<unknown>) {
+    setBusy(true);
+    setMessage('');
+    try {
+      await task();
+      setRules((await statements.rules()).rules);
+      setMessage('Pengaturan berlaku untuk impor berikutnya.');
+    } catch {
+      setMessage('Gagal menyimpan. Periksa pilihan dan koneksi ke Saku.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="card stack-12 statements">
+      <div className="statement-row">
+        <h2 className="section-title">Statement BCA</h2>
+        <span className="section-meta">Inbox · {inbox || 'Memuat…'}</span>
+      </div>
+      <div className="section-meta">Gunakan folder lokal di Mac mini melalui SAKU_INBOX_DIR. Laporan dengan mutasi bank dianalisis secara lokal.</div>
+      <details>
+        <summary>Aturan merchant ({rules.length})</summary>
+        {!rules.length && <p>Aktifkan “Ingat merchant ini” saat memeriksa transaksi.</p>}
+        {rules.map(rule => (
+          <div className="statement-row" key={rule.id}>
+            <label className="field">
+              {rule.merchant_key} · {rule.source_type === 'bca_cc' ? 'Kartu Kredit' : 'BCA'}
+              <select className="select" value={rule.category_id ?? ''} disabled={busy}
+                onChange={e => {
+                  const category = Number(e.target.value) || null;
+                  void update(() => statements.updateRule(rule.id, category));
+                }}>
+                <option value="">Abaikan otomatis</option>
+                {rule.category_id && !report.categories.some(c => c.id === rule.category_id) &&
+                  <option value={rule.category_id} disabled>Pos diarsipkan</option>}
+                {report.categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </label>
+            <button className="btn btn-secondary" disabled={busy} onClick={() => {
+              if (window.confirm('Hapus aturan merchant ini?')) void update(() => statements.removeRule(rule.id));
+            }}>Hapus</button>
+          </div>
+        ))}
+      </details>
+      {config && (
+        <details>
+          <summary>Transfer sendiri, investasi & nominal besar</summary>
+          <form className="stack-12" onSubmit={e => {
+            e.preventDefault();
+            const values = new FormData(e.currentTarget);
+            const list = (name: string) => String(values.get(name)).split(',').map(v => v.trim()).filter(Boolean);
+            void update(() => statements.updateExclusions({
+              aliases: list('aliases'), keywords: list('keywords'), threshold: Number(values.get('threshold')),
+            }));
+          }}>
+            <p className="section-meta">Transfer yang cocok akan diabaikan. Pisahkan setiap entri dengan koma.</p>
+            <label className="field">Nama rekening sendiri
+              <input className="input" name="aliases" defaultValue={config.aliases.join(', ')} />
+            </label>
+            <label className="field">Kata kunci investasi
+              <input className="input" name="keywords" defaultValue={config.keywords.join(', ')} />
+            </label>
+            <label className="field">Periksa merchant baru mulai dari (Rp)
+              <input className="input" type="number" name="threshold" defaultValue={config.threshold} min="1" required />
+            </label>
+            <button className="btn btn-primary" disabled={busy}>Simpan filter</button>
+          </form>
+        </details>
+      )}
+      {message && <div role="status">{message}</div>}
+    </section>
+  );
+}
