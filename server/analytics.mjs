@@ -48,6 +48,66 @@ function getTimeBucket(timeStr) {
   return 'Late Night (22-05)';
 }
 
+function medianAmount(rows) {
+  const amounts = rows.map((row) => row.amount).sort((a, b) => a - b);
+  const mid = Math.floor(amounts.length / 2);
+  return amounts.length % 2 ? amounts[mid] : (amounts[mid - 1] + amounts[mid]) / 2;
+}
+
+// Use the ledger for amounts, accounts and dates so edits and deletions take effect.
+// Only the stable merchant key and installment flag come from staging.
+function recurringCharges(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!row.merchant_key || !['BCA', 'Kartu Kredit'].includes(row.account)) continue;
+    const reasons = JSON.parse(row.reasons);
+    if (reasons.includes('installment') || reasons.includes('installment_review')) continue;
+    const key = row.account + '|' + row.merchant_key;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+
+  const recurring = [];
+  for (const charges of groups.values()) {
+    if (charges.length < 2) continue;
+    const median = medianAmount(charges);
+    const similar = charges.filter((row) => Math.abs(row.amount - median) <= median * 0.1);
+    if (similar.length < 2) continue;
+
+    // Find the strongest billing window. Count each month once, preferring
+    // the most recent charge if multiple purchases fall in the same window.
+    let best = [];
+    for (let day = 1; day <= 24; day++) {
+      const months = new Map();
+      for (const row of similar) {
+        const billed = Number(row.date.slice(8));
+        if (billed >= day && billed <= day + 7) months.set(row.date.slice(0, 7), row);
+      }
+      if (months.size >= best.length) best = [...months.values()];
+    }
+    if (best.length < 2) continue;
+    const typical = medianAmount(best);
+    if (best.some((row) => Math.abs(row.amount - typical) > typical * 0.1)) continue;
+    const last = best.at(-1);
+    const [year, month, day] = last.date.split('-').map(Number);
+    const nextMonth = getMonthKey(new Date(year, month, 1));
+    const endOfMonth = best.every((row) => Number(row.date.slice(8)) === getDaysInMonth(row.date.slice(0, 7)));
+    const days = getDaysInMonth(nextMonth);
+    const nextDay = endOfMonth ? days : Math.min(day, days);
+    recurring.push({
+      merchantKey: last.merchant_key,
+      merchantName: last.description,
+      account: last.account,
+      typicalAmountIdr: Math.round(typical),
+      monthsObserved: best.length,
+      lastDate: last.date,
+      expectedNextDate: `${nextMonth}-${String(nextDay).padStart(2, '0')}`,
+      confidence: Math.min(95, 50 + 10 * best.length) / 100,
+    });
+  }
+  return recurring.sort((a, b) => b.typicalAmountIdr - a.typicalAmountIdr);
+}
+
 export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
   const monthKey = /^\d{4}-\d{2}$/.test(rawMonthKey || '') ? rawMonthKey : getMonthKey(now);
   ensureMonthBudgets(db, monthKey);
@@ -388,6 +448,16 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
   const wantsPct = totalSpent > 0 ? Math.round((wantsSpent / totalSpent) * 1000) / 10 : 0;
   const impulsiveRatio = totalSpent > 0 ? Math.round((impulsiveTotal / totalSpent) * 1000) / 10 : 0;
 
+  const payday = computePaydayCountdown(settings.payday_day, now);
+  // Round once at month end. Preserve the legacy rounded daily projection in summary.
+  const projectedMonthEndIdr = elapsedDays ? Math.round((totalSpent / elapsedDays) * totalDays) : 0;
+  const linkedRows = db.prepare(`
+    SELECT t.date, t.amount, t.account, t.description, s.merchant_key, s.reasons
+    FROM transactions t JOIN statement_items s ON s.transaction_id = t.id
+    WHERE s.status = 'committed' AND t.date BETWEEN ? AND ?
+    ORDER BY t.date, t.id
+  `).all(`${trendMonths[0]}-01`, endDate);
+
   return {
     monthKey,
     monthLabel: formatMonthLabel(monthKey, true),
@@ -399,7 +469,18 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
     elapsedDays,
     remainingDays,
     monthElapsedPct,
-    payday: computePaydayCountdown(settings.payday_day, now),
+    payday,
+    forecast: {
+      projectedMonthEndIdr,
+      daysUntilPayday: payday.daysUntil,
+      remainingBudgetIdr: remainingBudget,
+      safeDailyUntilPaydayIdr: isCurrentMonth && payday.daysUntil > 0
+        ? Math.floor(Math.max(0, remainingBudget) / payday.daysUntil)
+        : null,
+      projectedOverrunIdr: Math.max(0, projectedMonthEndIdr - totalBudget),
+    },
+    hasStatementData: linkedRows.length > 0,
+    recurring: recurringCharges(linkedRows),
     summary: {
       totalBudget,
       totalAllocatedSum,

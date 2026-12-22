@@ -130,6 +130,67 @@ export function initDatabase(dbPath) {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_tx_sec_cat ON transactions(secondary_category_id)');
 
+  // Keep bank provenance and deduplication entirely outside the live ledger.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS statement_imports (
+     id INTEGER PRIMARY KEY,
+     file_sha256 TEXT NOT NULL UNIQUE CHECK(length(file_sha256)=64),
+     origin TEXT NOT NULL CHECK(origin IN ('upload','inbox')),
+     source_type TEXT CHECK(source_type IN ('bca_debit','bca_cc')),
+     period_start TEXT, period_end TEXT,
+     status TEXT NOT NULL CHECK(status IN
+       ('needs_password','needs_period','staged','failed')),
+     error_code TEXT,
+     duplicate_count INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS merchant_rules (
+     id INTEGER PRIMARY KEY,
+     source_type TEXT NOT NULL CHECK(source_type IN ('bca_debit','bca_cc')),
+     merchant_key TEXT NOT NULL CHECK(length(merchant_key)>0),
+     action TEXT NOT NULL CHECK(action IN ('assign_category','auto_ignore')),
+     category_id INTEGER REFERENCES categories(id),
+     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+     UNIQUE(source_type,merchant_key),
+     CHECK((action='assign_category')=(category_id IS NOT NULL))
+    );
+
+    CREATE TABLE IF NOT EXISTS statement_items (
+     id INTEGER PRIMARY KEY,
+     import_id INTEGER NOT NULL REFERENCES statement_imports(id),
+     row_no INTEGER NOT NULL,
+     fingerprint TEXT NOT NULL UNIQUE CHECK(length(fingerprint)=64),
+     occurrence_idx INTEGER NOT NULL CHECK(occurrence_idx>=0),
+     tx_date TEXT NOT NULL, posted_date TEXT,
+     amount INTEGER NOT NULL CHECK(amount>0),
+     direction TEXT NOT NULL CHECK(direction IN ('DB','CR')),
+     raw_desc TEXT NOT NULL, normalized_desc TEXT NOT NULL,
+     merchant_key TEXT NOT NULL,
+     status TEXT NOT NULL CHECK(status IN
+       ('auto_ready','needs_review','ignored','committed')),
+     reasons TEXT NOT NULL CHECK(json_valid(reasons)),
+     confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1),
+     category_id INTEGER REFERENCES categories(id),
+     secondary_category_id INTEGER REFERENCES categories(id),
+     secondary_amount INTEGER NOT NULL DEFAULT 0,
+     is_impulsive INTEGER NOT NULL DEFAULT 0 CHECK(is_impulsive IN (0,1)),
+     impulse_trigger TEXT,
+     version INTEGER NOT NULL DEFAULT 1,
+     transaction_id INTEGER UNIQUE REFERENCES transactions(id) ON DELETE SET NULL,
+     UNIQUE(import_id,row_no),
+     CHECK(secondary_amount>=0 AND secondary_amount<amount),
+     CHECK(secondary_amount=0 OR secondary_category_id IS NOT NULL),
+     CHECK(secondary_category_id IS NULL OR secondary_category_id<>category_id),
+     CHECK(status<>'auto_ready' OR confidence>=0.80),
+     CHECK(status NOT IN ('auto_ready','committed') OR
+       (category_id IS NOT NULL AND direction='DB')),
+     CHECK(transaction_id IS NULL OR status='committed')
+    );
+    CREATE INDEX IF NOT EXISTS idx_si_queue ON statement_items(status,tx_date,id);
+    CREATE INDEX IF NOT EXISTS idx_si_merchant ON statement_items(merchant_key,tx_date);
+  `);
+
   // Seed default categories if table is empty
   const catCount = db.prepare('SELECT COUNT(*) as c FROM categories').get().c;
   if (catCount === 0) {

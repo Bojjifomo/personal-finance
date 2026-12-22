@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import express from 'express';
+import { mountStatements } from './statements.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   IMPULSE_TRIGGERS,
@@ -44,12 +45,15 @@ function loadDotEnv() {
   }
 }
 
-export function createApp({ dbPath } = {}) {
+export function createApp({ dbPath, inboxDir } = {}) {
   loadDotEnv();
   const { db, dbPath: resolvedDbPath } = initDatabase(dbPath);
   const app = express();
 
-  app.use(express.json({ limit: '12mb' }));
+  const json = express.json({ limit: '12mb' });
+  // Parse bank payloads only after authentication, with a dedicated error boundary.
+  app.use((req, res, next) => /^\/api\/statements(?:\/|$)/i.test(req.path)
+    ? next() : json(req, res, next));
 
   // In-memory session tokens for optional PIN unlock (valid while server runs)
   const validSessions = new Set();
@@ -190,6 +194,8 @@ export function createApp({ dbPath } = {}) {
     if (token && validSessions.has(token)) return next();
     return res.status(401).json({ error: 'locked', message: 'Masukkan PIN untuk membuka Saku.' });
   });
+
+  const stop = mountStatements(app, db, inboxDir);
 
   // --- Monthly Report & Analytics ---
   app.get('/api/report', (req, res) => {
@@ -552,6 +558,14 @@ export function createApp({ dbPath } = {}) {
   app.post('/api/scan-receipt', async (req, res) => {
     try {
       const { imageBase64, mimeType, rawText } = req.body || {};
+      if (imageBase64) {
+        const bytes = Buffer.from(String(imageBase64).split(',').pop(), 'base64');
+        if (bytes.includes('%PDF-') || /pdf|csv/i.test(mimeType || '') ||
+            /^(?:data:)?(?:application\/pdf|text\/csv)/i.test(imageBase64) ||
+            /(?:tanggal|date)[,;\t].*(?:keterangan|description)/i.test(bytes.subarray(0, 4096).toString())) {
+          return res.status(422).json({ error: 'Gunakan menu Statement BCA.' });
+        }
+      }
       if (!imageBase64 && !rawText) {
         return res.status(400).json({ error: 'Kirim foto struk (imageBase64) atau teks struk (rawText).' });
       }
@@ -694,6 +708,10 @@ export function createApp({ dbPath } = {}) {
       return res.status(400).json({ error: 'File CSV kosong.' });
     }
 
+    // Bank exports must go through staging even if the user opens the older sheet importer.
+    if (/^[ \t"]*(?:TANGGAL|DATE)"?[,;\t][^\r\n]*(?:DB\/CR|DEBET|KREDIT|SALDO|MUTASI|CABANG|BALANCE)\b/im.test(csvText)) {
+      return res.status(422).json({ error: 'Gunakan menu Statement BCA untuk mutasi bank.' });
+    }
     const lines = csvText.split(/\r?\n/).filter((l) => l.trim().length > 0);
     if (lines.length < 2) return res.status(400).json({ error: 'CSV harus memiliki header dan minimal 1 baris data.' });
 
@@ -837,7 +855,7 @@ export function createApp({ dbPath } = {}) {
     });
   }
 
-  return { app, db };
+  return { app, db, stop };
 }
 
 // Direct server start when executed as main entry
@@ -846,8 +864,17 @@ if (isMain) {
   loadDotEnv();
   const PORT = Number(process.env.PORT || 3456);
   const HOST = process.env.HOST || '127.0.0.1';
-  const { app } = createApp();
-  app.listen(PORT, HOST, () => {
+  const { app, db, stop } = createApp({ inboxDir: process.env.SAKU_INBOX_DIR });
+  const server = app.listen(PORT, HOST, () => {
     console.log(`Saku Spending Tracker running at http://${HOST}:${PORT}`);
   });
+  let closing = false;
+  async function shutdown() {
+    if (closing) return;
+    closing = true;
+    await Promise.all([stop(), new Promise(resolve => server.close(resolve))]);
+    db.close();
+  }
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
