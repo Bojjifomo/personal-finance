@@ -395,3 +395,88 @@ test('Extra identical rows in an overlapping export require review, duplicate ID
   await api('commit', 'POST', { items: [ref(extra), ref(extra)] }, 422);
   assert.equal(fund().tx_count, 0);
 });
+
+test('Real-world BCA Debit PDF handles non-zero sen, unmarked credits, wrapped PERIODE, and multi-line PDFKit layout', () => {
+  const realDebitPdf = [
+    'REKENING TAHAPAN XPRESI',
+    'KCP SUDIRMAN',
+    'PERIODE',
+    ': DESEMBER 2026',
+    'HALAMAN : 1 / 2',
+    'TANGGAL',
+    'KETERANGAN',
+    'CBG',
+    'MUTASI',
+    'SALDO',
+    '01/12 SALDO AWAL 5,000,000.43',
+    '02/12',
+    'TRSF E-BANKING DB',
+    '0212/FTSCY/WS95011',
+    '185000.00',
+    'WARUNG KOPI KENANGAN',
+    '0000',
+    '185,000.00 DB',
+    '4,815,000.43',
+    '05/12 SETORAN TUNAI 500,000.00 5,315,000.43',
+    '31/12 BUNGA 1,234.56 5,316,234.99',
+    '31/12 PAJAK BUNGA 246.91 DB 5,315,988.08',
+    'CATATAN : APABILA DALAM 14 HARI TIDAK ADA SANGGAHAN',
+    'HALO BCA 1500888',
+  ].join('\n');
+
+  const res = parseStatement(realDebitPdf);
+  assert.equal(res.sourceType, 'bca_debit');
+  assert.equal(res.periodStart, '2026-12-01');
+  assert.equal(res.periodEnd, '2026-12-31');
+  assert.deepEqual(res.rows.map(r => r.amount), [185000, 500000, 1235, 247]);
+  assert.deepEqual(res.rows.map(r => r.direction), ['DB', 'CR', 'CR', 'DB']);
+  assert.match(res.rows[0].rawDescription, /WARUNG KOPI KENANGAN/);
+});
+
+test('Real-world KlikBCA CSV accepts Tanggal Transaksi header and skips PEND rows', () => {
+  const realKlikCsv = [
+    'Informasi Rekening',
+    'Periode,01/12/2026 - 22/12/2026',
+    '"Tanggal Transaksi","Keterangan","Cabang","Jumlah","Saldo"',
+    "'02/12,\"QRIS KOPI TUKU\",0000,\"42,000.00 DB\",\"4,958,000.00\"",
+    "'PEND,\"QRIS PENDING MERCHANT\",0000,\"50,000.00 DB\",\"4,908,000.00\"",
+    'Saldo Awal,5000000.00',
+  ].join('\n');
+
+  const res = parseStatement(realKlikCsv);
+  assert.equal(res.sourceType, 'bca_debit');
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].amount, 42000);
+  assert.equal(res.rows[0].direction, 'DB');
+});
+
+test('Real-world BCA Credit Card PDF handles DD-DES dates, header due dates, CR without space, and legal footers', () => {
+  const realCcPdf = [
+    'PT. BANK CENTRAL ASIA TBK',
+    'LAPORAN TAGIHAN KARTU KREDIT',
+    'TANGGAL CETAK TAGIHAN',
+    '15 DESEMBER 2026',
+    'TANGGAL JATUH TEMPO',
+    '05/01/2027',
+    'KREDIT LIMIT 25.000.000',
+    'PEMBAYARAN MINIMUM 500.000',
+    'TGL. TRANSAKSI TGL. PEMBUKUAN KETERANGAN JUMLAH (RP)',
+    '04-DES 05-DES STARBUCKS GRAND INDONESIA 68.000',
+    '07-DES',
+    '08-DES',
+    'UNIQLO SENAYAN CITY JAKARTA',
+    '499.000,50',
+    '10-DES 11-DES PEMBAYARAN - THANK YOU 1.500.000,00CR',
+    'SUB TOTAL 567.001',
+    'REWARD BCA : 12.500',
+    'APABILA DALAM 14 HARI SEJAK TANGGAL CETAK',
+    'HALO BCA 1500888',
+  ].join('\n');
+
+  const res = parseStatement(realCcPdf);
+  assert.equal(res.sourceType, 'bca_cc');
+  assert.deepEqual(res.rows.map(r => r.date), ['2026-12-04', '2026-12-07', '2026-12-10']);
+  assert.deepEqual(res.rows.map(r => r.amount), [68000, 499001, 1500000]);
+  assert.deepEqual(res.rows.map(r => r.direction), ['DB', 'DB', 'CR']);
+});
+

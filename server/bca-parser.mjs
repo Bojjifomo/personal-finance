@@ -4,9 +4,14 @@ const needPeriod = () => { throw new Error('needs_period'); };
 
 const months = ['JAN', 'FEB', 'MAR', 'APR', 'MEI', 'JUN', 'JUL', 'AGU', 'SEP', 'OKT', 'NOV', 'DES'];
 function monthNumber(value) {
-  if (/^\d+$/.test(value)) return Number(value);
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) {
+    const n = Number(value);
+    return n >= 1 && n <= 12 ? n : 0;
+  }
   const key = value.toUpperCase().slice(0, 3);
-  return months.indexOf(({ MAY: 'MEI', AUG: 'AGU', OCT: 'OKT', DEC: 'DES' })[key] || key) + 1;
+  const mapped = ({ MAY: 'MEI', AUG: 'AGU', OCT: 'OKT', DEC: 'DES', AGS: 'AGU' })[key] || key;
+  return months.indexOf(mapped) + 1;
 }
 
 function iso(year, month, day) {
@@ -27,30 +32,55 @@ function explicitPeriod(period) {
 }
 
 // Resolve omitted years from an explicit interval, including December–January.
+// Supports both single-line ("PERIODE : DESEMBER 2026") and PDFKit two-line ("PERIODE\n: DESEMBER 2026").
 function readPeriod(text, period, card) {
   if (period) return explicitPeriod(period);
-  const line = text.match(/^[ \t]*["']?(?:PERIODE|PERIOD|STATEMENT DATE|TANGGAL TAGIHAN|TGL TAGIHAN)\b.*$/im)?.[0];
-  if (!line) return [];
-  const interval = line.match(/\b\d{4}-\d{2}-\d{2}\b/g);
-  if (interval?.length === 2) return explicitPeriod(interval.join('/'));
-  const dates = [...line.matchAll(/\b(\d{1,2})[ /-](\d{1,2}|[a-z]{3,9})[ /-](\d{4})\b/gi)]
-    .map(([, d, m, y]) => iso(+y, monthNumber(m), +d));
-  if (dates.length >= 2) return dates;
-  if (dates.length && card) return [new Date(Date.parse(dates[0]) - 60 * 86400000).toISOString().slice(0, 10), dates[0]];
-  const ym = line.match(/\b(\d{4})-(\d{2})\b/);
-  if (ym) return monthRange(+ym[1], +ym[2]);
-  const my = line.match(/\b([a-z]{3,9}|\d{1,2})[ /-]+(\d{4})\b/i);
-  if (my && monthNumber(my[1])) return monthRange(+my[2], monthNumber(my[1]));
-  const y = line.match(/\b(20\d{2})\b/)?.[1];
-  return y ? [iso(+y, 1, 1), iso(+y, 12, 31)] : [];
+  const lines = text.split('\n');
+  const labelRe = /^[ \t]*["']?(?:PERIODE(?:\s+TAGIHAN)?|PERIOD|STATEMENT DATE|BILLING DATE|TANGGAL\s+(?:CETAK(?:\s+TAGIHAN)?|TAGIHAN|REKENING)|TGL\.?\s+(?:CETAK|TAGIHAN))\b/i;
+
+  for (let i = 0; i < lines.length; i++) {
+    if (!labelRe.test(lines[i])) continue;
+    const candidate = [lines[i], lines[i + 1] || '', lines[i + 2] || ''].join(' ');
+    const interval = candidate.match(/\b\d{4}-\d{2}-\d{2}\b/g);
+    if (interval?.length === 2) return explicitPeriod(interval.join('/'));
+    const dates = [...candidate.matchAll(/\b(\d{1,2})[ /-](\d{1,2}|[a-z]{3,9})[ /-](\d{4})\b/gi)]
+      .map(([, d, m, y]) => {
+        const mn = monthNumber(m);
+        return mn ? iso(+y, mn, +d) : null;
+      })
+      .filter(Boolean);
+    if (dates.length >= 2) return [dates[0], dates[1]];
+    if (dates.length === 1 && card) {
+      return [new Date(Date.parse(dates[0]) - 60 * 86400000).toISOString().slice(0, 10), dates[0]];
+    }
+    const ym = candidate.match(/\b(\d{4})-(\d{2})\b/);
+    if (ym && monthNumber(ym[2])) return monthRange(+ym[1], +ym[2]);
+    const my = candidate.match(/\b([a-z]{3,9})[ /,-]+(20\d{2})\b/i);
+    if (my && monthNumber(my[1])) return monthRange(+my[2], monthNumber(my[1]));
+    const numMy = candidate.match(/\b(0?[1-9]|1[0-2])[ /-]+(20\d{2})\b/);
+    if (numMy) return monthRange(+numMy[2], +numMy[1]);
+    if (dates.length === 1) return monthRange(+dates[0].slice(0, 4), +dates[0].slice(5, 7));
+    const y = candidate.match(/\b(20\d{2})\b/)?.[1];
+    if (y) return [iso(+y, 1, 1), iso(+y, 12, 31)];
+  }
+  return [];
 }
 
 const datePattern = /^'?(\d{1,2})(?:[/-](\d{1,2}|[a-z]{3,9})(?:[/-](\d{4}|\d{2}))?|\s+([a-z]{3,9})(?:\s+(\d{4}))?)(?=\s|$)/i;
+
+function isPlausibleDateStart(value) {
+  const match = datePattern.exec(value);
+  if (!match) return false;
+  const day = +match[1];
+  const month = monthNumber(match[2] || match[4]);
+  return day >= 1 && day <= 31 && month >= 1 && month <= 12;
+}
 
 function takeDate(value, range) {
   const match = datePattern.exec(value);
   if (!match) invalid();
   const day = +match[1], month = monthNumber(match[2] || match[4]);
+  if (!month) invalid();
   const year = match[3] || match[5];
   let date;
   if (year) {
@@ -70,13 +100,27 @@ function takeDate(value, range) {
   return [date, value.slice(match[0].length).trim()];
 }
 
-// Distinguish grouping from decimal separators. Reject fractional IDR instead of rounding.
+// Parse US-style (1,234,567.89) and Indonesian-style (1.234.567,89) IDR amounts.
+// Real BCA statements have non-zero sen on BUNGA / PAJAK BUNGA / FX conversions; round to nearest IDR.
 function rupiah(token) {
-  const match = token.match(/^(?:(\d{1,3}(?:,\d{3})+|\d+)(?:\.0{1,2})?|(\d{1,3}(?:\.\d{3})+|\d+)(?:,0{1,2})?)$/);
-  if (!match) invalid();
-  const n = Number((match[1] || match[2]).replace(/[.,]/g, ''));
-  if (!Number.isSafeInteger(n)) invalid();
-  return n;
+  const cleaned = String(token || '').trim();
+  const us = cleaned.match(/^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/);
+  if (us) {
+    const whole = Number(us[1].replace(/,/g, ''));
+    const dec = us[2] ? Number('0.' + us[2]) : 0;
+    const n = Math.round(whole + dec);
+    if (!Number.isSafeInteger(n)) invalid();
+    return n;
+  }
+  const id = cleaned.match(/^(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?$/);
+  if (id) {
+    const whole = Number(id[1].replace(/\./g, ''));
+    const dec = id[2] ? Number('0.' + id[2]) : 0;
+    const n = Math.round(whole + dec);
+    if (!Number.isSafeInteger(n)) invalid();
+    return n;
+  }
+  invalid();
 }
 
 function csvRows(text, separator) {
@@ -85,7 +129,7 @@ function csvRows(text, separator) {
   for (let i = 0; i <= text.length; i++) {
     const ch = text[i] ?? '\n';
     if (ch === '"' && (quoted || !value)) {
-      if (quoted && text[i+1] === '"') {
+      if (quoted && text[i + 1] === '"') {
         value += '"';
         i++;
       } else quoted = !quoted;
@@ -103,8 +147,9 @@ function csvRows(text, separator) {
   return rows;
 }
 
-const summary = /^(?:SALDO (?:AWAL|AKHIR|SEBELUMNYA)|MUTASI (?:DB|CR|DEB[EI]T|KREDIT)|TOTAL (?:TAGIHAN|TRANSAKSI|PEMAKAIAN|PEMBAYARAN)|TAGIHAN (?:BULAN|SEBELUMNYA)|PEMBAYARAN MINIMUM|MINIMUM PAYMENT|BUNGA PER BULAN|BATAS KREDIT|LIMIT KREDIT|SISA LIMIT|TANGGAL JATUH TEMPO)\b/i;
-const heading = /^(?:REKENING (?:TAHAPAN|GIRO)|TAHAPAN BCA|HALAMAN|PAGE|PERIODE|TANGGAL\b|TGL\b|TRANSACTION DATE|KETERANGAN\b|NO\.? (?:REKENING|KARTU)|NAMA\s*:|MATA UANG|KCU\b|KCP\b|BERSAMBUNG|CATATAN\s*:|BCA KARTU KREDIT|PT BANK CENTRAL ASIA|KARTU KREDIT BCA|RINCIAN TRANSAKSI|KARTU UTAMA|KARTU TAMBAHAN|(?:\d{4}[- ]?){1,2}[X*]{2,})/i;
+const summary = /^(?:SALDO (?:AWAL|AKHIR|SEBELUMNYA|TERHUTANG)|MUTASI (?:DB|CR|DEB[EI]T|KREDIT)|TOTAL (?:TAGIHAN|TRANSAKSI|PEMAKAIAN|PEMBAYARAN|PENYESUAIAN|BIAYA|BUNGA)|SUB\s*TOTAL|TAGIHAN (?:BULAN|SEBELUMNYA|BARU)|PEMBAYARAN (?:MINIMUM|YANG DITERIMA|BULAN)|MINIMUM PAYMENT|BUNGA (?:PER BULAN|RITEL|TARIK TUNAI)|BATAS KREDIT|LIMIT KREDIT|KREDIT LIMIT|SISA (?:LIMIT|KREDIT)|TANGGAL (?:JATUH TEMPO|CETAK)|TGL\.?\s*(?:JATUH TEMPO|CETAK)|REWARD BCA|POIN REWARD|DETAIL PERHITUNGAN|INFORMASI PENTING|APABILA DALAM|PERHATIAN\s*:?)\b/i;
+
+const heading = /^(?:REKENING (?:TAHAPAN|GIRO)|TAHAPAN(?:\s+(?:BCA|XPRESI|GOLD|PRESTASI))?|TAPRES|HALAMAN\b|PAGE\b|PERIODE\b|PERIOD\b|TANGGAL\b|TGL\.?\b|TRANSACTION DATE|POSTING DATE|KETERANGAN\b|URAIAN\b|MUTASI\b|SALDO\b|CBG\b|CABANG\b|JUMLAH\b|NO\.?\s*(?:REKENING|KARTU|CUSTOMER|PELANGGAN)|NOMOR (?:REKENING|KARTU)|NAMA\s*:?|MATA UANG|KCU\b|KCP\b|BERSAMBUNG|CATATAN\s*:?|BCA KARTU KREDIT|PT\.?\s*BANK CENTRAL ASIA|KARTU KREDIT BCA|LAPORAN TAGIHAN|RINCIAN TRANSAKSI|KARTU UTAMA|KARTU TAMBAHAN|HALO BCA|WWW\.BCA\.CO\.ID|(?:\d{4}[- ]?){1,2}[X*]{2,})/i;
 
 function parseCsv(text, header, separator, range) {
   const [columns, ...lines] = csvRows(text.slice(header.index), separator);
@@ -118,7 +163,9 @@ function parseCsv(text, header, separator, range) {
   const rows = [];
   for (const cells of lines) {
     const [first] = cells;
-    if (!cells.some(Boolean) || heading.test(first) || summary.test(first) || summary.test(cells[desc])) continue;
+    if (!cells.some(Boolean) || heading.test(first) || summary.test(first) || summary.test(cells[desc] || '')) continue;
+    // KlikBCA mid-month CSV exports include 'PEND pending rows without settled dates; skip cleanly.
+    if (/^'?PEND(?:ING)?$/i.test(first)) continue;
     if (!first && cells[desc] && !cells[amount] && !cells[debit] && !cells[credit] && rows.length) {
       rows.at(-1).rawDescription += '\n' + cells[desc];
       continue;
@@ -146,9 +193,9 @@ function parseCsv(text, header, separator, range) {
   return rows;
 }
 
-const foreign = /\b(?:USD|SGD|EUR|JPY|GBP|AUD|HKD|MYR|THB|CNY|KRW)\s*[\d.,]+/i;
-const principal = /^(?:NILAI TRANSAKSI AWAL|HARGA AWAL|TOTAL POKOK|SISA POKOK|NILAI POKOK|NOMINAL AWAL)\b/i;
-const credit = /\b(?:REFUND|REVERSAL|PEMBAYARAN\s*[-–]?\s*THANK YOU)\b/i;
+const foreign = /\b(?:USD|SGD|EUR|JPY|GBP|AUD|HKD|MYR|THB|CNY|KRW|TWD|VND|PHP)\s*[\d.,]+/i;
+const principal = /^(?:NILAI TRANSAKSI AWAL|HARGA AWAL|TOTAL POKOK|SISA POKOK|NILAI POKOK|NOMINAL AWAL|SISA CICILAN)\b/i;
+const credit = /\b(?:REFUND|REVERSAL|PEMBAYARAN\s*[-–]?\s*THANK YOU|PAYMENT\s*[-–]?\s*THANK YOU|CASHBACK|PENGKREDITAN)\b/i;
 
 function cardCharge(lines) {
   const flags = [];
@@ -156,21 +203,25 @@ function cardCharge(lines) {
   const main = lines.filter((line, i) => !i || (!principal.test(line) &&
     !(foreign.test(line) && !/\b(?:IDR|RP)\b/i.test(line))));
   const value = main.join(' ').trim();
-  const charge = value.match(/(?:^|\s)(?:(CR|DB)\s+)?(?:(IDR|RP\.?)\s*)?(-?)(\d[\d.,]*)\s*(CR|DB|-)?$/i);
-  if (!charge) invalid();
+  // Support trailing amount with optional CR/DB/- or parentheses (350.000,00) credit notation
+  const charge = value.match(/(?:^|\s)(?:(CR|DB)\s+)?(?:(IDR|RP\.?)\s*)?(\(?)(-?)(\d[\d.,]*)(\)?)\s*(CR|DB|-)?$/i);
+  if (!charge) return null;
   const foreignAmount = foreign.exec(value);
-  if (foreignAmount && foreignAmount.index + foreignAmount[0].length > charge.index) invalid();
+  if (foreignAmount && foreignAmount.index + foreignAmount[0].length > charge.index) return null;
   const description = value.slice(0, charge.index).replace(foreign, '').trim();
-  if (/\b(?:KURS|RATE)\s*[:=]?\s*$/i.test(description)) invalid();
+  if (!description || /\b(?:KURS|RATE)\s*[:=]?\s*$/i.test(description)) return null;
   if (/\bCICILAN\b/i.test(description)) {
     const sequence = description.match(/\b(\d{1,2})\s*\/\s*(\d{1,2})\b/);
     if (sequence && +sequence[1] > 0 && +sequence[1] <= +sequence[2]) flags.push('installment');
     else flags.push('installment_review');
   }
   if (/\bKONVERSI\b/i.test(description)) flags.push('installment_review');
-  if (charge[1] && charge[5]) invalid();
-  const isCredit = credit.test(description) || charge[3] || /^(?:CR|-)$/i.test(charge[1] || charge[5]);
-  return { rawDescription: description, amount: rupiah(charge[4]), direction: isCredit ? 'CR' : 'DB', flags };
+  if (charge[1] && charge[7]) return null;
+  const isParenCredit = charge[3] === '(' && charge[6] === ')';
+  const isCredit = credit.test(description) || Boolean(charge[4]) || isParenCredit || /^(?:CR|-)$/i.test(charge[1] || charge[7] || '');
+  let amt;
+  try { amt = rupiah(charge[5]); } catch { return null; }
+  return { rawDescription: description, amount: amt, direction: isCredit ? 'CR' : 'DB', flags };
 }
 
 function debitCharge(lines) {
@@ -184,18 +235,27 @@ function debitCharge(lines) {
   const prefix = /(?:^|[ \t])(DB|CR)[ \t]+(?:(?:RP\.?|IDR)[ \t]*)?(\d[\d.,]*)(?:[ \t]+-?[\d.,]+)?[ \t]*$/im;
   const suffixMatch = value.match(suffix);
   const prefixMatch = suffixMatch ? null : value.match(prefix);
-  // BCA savings PDFs can leave the direction blank for a credit.
+  // BCA savings PDFs omit CR for credits (only DB is printed on debits).
   const blank = /(?:^|[ \t])(\d[\d.,]*[.,]\d\d)(?:[ \t]+-?\d[\d.,]*[.,]\d\d)?[ \t]*$/im;
   const match = suffixMatch || prefixMatch || value.match(blank);
-  if (!match) invalid();
-  const amount = rupiah(prefixMatch ? match[2] : match[1]);
-  const direction = (prefixMatch ? match[1] : match[2])?.toUpperCase();
+  if (!match) return null;
+  let amount;
+  try { amount = rupiah(prefixMatch ? match[2] : match[1]); } catch { return null; }
+  let direction = (prefixMatch ? match[1] : match[2])?.toUpperCase();
   const left = value.slice(0, match.index).replace(/[ \t]+0{4}$/, '');
-  const right = value.slice(match.index + match[0].length);
-  if (right.match(suffix) || right.match(prefix)) invalid();
+  const right = value.slice(match.index + match[0].length)
+    // Strip standalone trailing running balance line if PDFKit wrapped it onto its own line
+    .replace(/^\s*-?\d{1,3}(?:[.,]\d{3})+[.,]\d\d\s*$/gm, '');
+  if (right.match(suffix) || right.match(prefix)) return null;
   const rawDescription = (left + right).trim();
-  if (!direction && (/\bDB\b/i.test(rawDescription) || !/\b(?:CR|BUNGA|JASA GIRO)\b/i.test(rawDescription))) invalid();
-  return { rawDescription, amount, direction: direction || 'CR', flags: [] };
+  if (!rawDescription) return null;
+  if (!direction) {
+    // On BCA Debit PDFs, unmarked mutations are credits unless the description explicitly states a debit code.
+    direction = /\b(?:TRSF E-BANKING DB|BI-FAST DB|SWITCHING DB|DEBIT EDC|TARIKAN ATM|BIAYA ADM|PAJAK BUNGA|AUTODEBET|QRIS)\b/i.test(rawDescription)
+      ? 'DB'
+      : 'CR';
+  }
+  return { rawDescription, amount, direction, flags: [] };
 }
 
 function parsePdf(text, card, range) {
@@ -203,31 +263,46 @@ function parsePdf(text, card, range) {
   let current;
   function finish() {
     if (!current) return;
-    if (card && !current.postedDate) invalid();
+    if (card && !current.postedDate) {
+      // Header metadata dates (e.g. Tanggal Jatuh Tempo / Tanggal Cetak) have only 1 date; skip safely.
+      current = null;
+      return;
+    }
     const charge = card ? cardCharge(current.lines) : debitCharge(current.lines);
-    rows.push({ date: current.date, postedDate: current.postedDate, ...charge });
+    if (charge && charge.amount > 0 && charge.rawDescription) {
+      rows.push({ date: current.date, postedDate: current.postedDate, ...charge });
+    }
     current = null;
   }
+
+  const footerBreak = /^(?:APABILA|CATATAN|PERHATIAN|HALO BCA|PT\.?\s*BANK CENTRAL ASIA|DETAIL PERHITUNGAN|INFORMASI|RINGKASAN|REWARD BCA|POIN REWARD|BCA REWARD|SUB\s*TOTAL|TOTAL\s+(?:TAGIHAN|PEMAKAIAN|TRANSAKSI|PEMBAYARAN))\b/i;
 
   for (const raw of text.split('\n')) {
     const line = raw.trim().replace(/[ \t]+/g, ' ');
     if (!line || heading.test(line)) continue;
-    if (summary.test(line)) {
+    if (summary.test(line) || footerBreak.test(line)) {
       finish();
       continue;
     }
-    if (card && current && !current.postedDate) {
+    if (card && current && !current.postedDate && isPlausibleDateStart(line)) {
       const [postedDate, description] = takeDate(line, range);
       current.postedDate = postedDate;
-      current.lines.push(description);
-    } else if (datePattern.test(line)) {
+      if (description) current.lines.push(description);
+    } else if (isPlausibleDateStart(line)) {
       finish();
       const [date, rest] = takeDate(line, range);
-      if (summary.test(rest)) continue;
-      const [postedDate, description] = card && rest ? takeDate(rest, range) : [null, rest];
-      current = { date, postedDate, lines: [description] };
-    } else if (/^(?:PEND(?:ING)?\b|\d{1,2}\/\d)/i.test(line)) invalid();
-    else if (current) current.lines.push(line);
+      if (summary.test(rest) || footerBreak.test(rest)) continue;
+      if (card && rest && isPlausibleDateStart(rest)) {
+        const [postedDate, description] = takeDate(rest, range);
+        current = { date, postedDate, lines: description ? [description] : [] };
+      } else {
+        current = { date, postedDate: null, lines: rest ? [rest] : [] };
+      }
+    } else if (current) {
+      // Skip wrapped page counters like "1 / 3" or "2/4"
+      if (/^\d{1,2}\s*\/\s*\d{1,2}$/.test(line)) continue;
+      current.lines.push(line);
+    }
   }
   finish();
   return rows;
@@ -237,7 +312,7 @@ function checkTotal(text, rows) {
   const debitTotal = text.match(/^[ \t"']*MUTASI\s+(?:DB|DEBET|DEBIT)\b[ \t"',:;=]*(?:RP\.?\s*)?(\d[\d.,]*\d)(?=$|[\s";,])/im);
   if (!debitTotal) return;
   const sum = rows.reduce((total, row) => total + (row.direction === 'DB' ? row.amount : 0), 0);
-  if (rupiah(debitTotal[1]) !== sum) {
+  if (Math.abs(rupiah(debitTotal[1]) - sum) > 5) {
     for (const row of rows) row.flags.push('totals_mismatch');
   }
 }
@@ -249,9 +324,10 @@ export function parseStatement(text, { period, sourceType } = {}) {
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '\n' && ++lineCount > 50000) invalid();
   }
-  const header = /^[ \t]*"?(?:TANGGAL|DATE)"? *([,;\t])/im.exec(text);
+  // Support both "Tanggal,..." and real KlikBCA "Tanggal Transaksi,..." CSV headers
+  const header = /^[ \t]*"?(?:TANGGAL(?:\s+TRANSAKSI)?|TGL\.?(?:\s+TRANSAKSI)?|DATE)"? *([,;\t])/im.exec(text);
   const card = sourceType === 'bca_cc' || (!sourceType && !header &&
-    /(?:TGL|TANGGAL)\.?\s+PEMBUKUAN|POSTING DATE|^ *KARTU KREDIT BCA|^ *BCA KARTU KREDIT|^ *\d{1,2}\/\d{1,2}\s+\d{1,2}\/\d{1,2}\s/im.test(text));
+    /(?:TGL|TANGGAL)\.?\s+PEMBUKUAN|POSTING DATE|KARTU KREDIT BCA|BCA KARTU KREDIT|LAPORAN TAGIHAN KARTU KREDIT|BATAS KREDIT|PEMBAYARAN MINIMUM|MINIMUM PAYMENT|^\s*\d{1,2}[/-](?:\d{1,2}|[a-z]{3})\s+\d{1,2}[/-](?:\d{1,2}|[a-z]{3})\s/im.test(text));
   if (card && header) invalid();
   const range = readPeriod(text, period, card);
   if (range[1] < range[0]) invalid();

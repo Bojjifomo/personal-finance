@@ -5,6 +5,8 @@ import { getMonthlyReport } from '../server/analytics.mjs';
 import { buildLocalCoachSummary } from '../server/ai-coach.mjs';
 import { analyzeDescription } from '../server/categorizer.mjs';
 import { scanReceipt } from '../server/scanner.mjs';
+import { extractStatement } from '../server/statement-extractor.mjs';
+import { parseStatement } from '../server/bca-parser.mjs';
 
 const [, , cmd, ...args] = process.argv;
 
@@ -22,6 +24,7 @@ Commands:
   npm run saku -- categories
   npm run saku -- categorize "<description>" [--amount=50000] [--time=22:30]
   npm run saku -- scan <path/to/receipt.jpg>
+  npm run saku -- test-statement <path/to/statement.pdf|csv> [--password=DDMMYYYY] [--period=YYYY-MM]
   npm run saku -- add <amount> <category> <description> [--secondary=<cat>] [--split=<amount>] [--account=BCA] [--impulsive] [--trigger="Laper / Bosen"] [--date=YYYY-MM-DD]
 `);
 }
@@ -30,6 +33,54 @@ const { db } = initDatabase();
 
 if (!cmd || cmd === 'help' || cmd === '--help') {
   usage();
+  process.exit(0);
+}
+
+if (cmd === 'test-statement') {
+  const filePath = args.find((a) => !a.startsWith('--'));
+  const flags = Object.fromEntries(
+    args
+      .filter((a) => a.startsWith('--'))
+      .map((f) => {
+        const [k, ...rest] = f.slice(2).split('=');
+        return [k, rest.length ? rest.join('=') : true];
+      })
+  );
+  if (!filePath || !fs.existsSync(filePath)) {
+    console.error('Usage: npm run saku -- test-statement /path/to/estatement.pdf [--password=DDMMYYYY] [--period=YYYY-MM]');
+    process.exit(1);
+  }
+  const bytes = fs.readFileSync(filePath);
+  const password = typeof flags.password === 'string' ? flags.password : undefined;
+  const period = typeof flags.period === 'string' ? flags.period : undefined;
+  try {
+    const text = await extractStatement(bytes, password);
+    const pages = text.split('\f').filter((p) => p.trim()).length;
+    console.log(`✅ Ekstraksi berhasil (${pages} halaman teks, ${text.length} karakter).`);
+    try {
+      const parsed = parseStatement(text, { period });
+      const dbSum = parsed.rows.filter((r) => r.direction === 'DB').reduce((s, r) => s + r.amount, 0);
+      const crSum = parsed.rows.filter((r) => r.direction === 'CR').reduce((s, r) => s + r.amount, 0);
+      console.log(`✅ Parsing BCA berhasil!`);
+      console.log(`   Tipe    : ${parsed.sourceType}`);
+      console.log(`   Periode : ${parsed.periodStart} s/d ${parsed.periodEnd}`);
+      console.log(`   Baris   : ${parsed.rows.length} transaksi (DB: ${fmtRp(dbSum)}, CR: ${fmtRp(crSum)})`);
+    } catch (parseErr) {
+      console.error(`❌ Ekstraksi PDF sukses, tapi parsing gagal: ${parseErr.message}`);
+      console.error('   Tip: jika perlu debug layout tanpa bocor data pribadi, cek 15 baris struktur awal (angka disensor):');
+      const masked = text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(0, 20)
+        .map((l) => l.replace(/\d{6,}/g, '******'));
+      for (const l of masked) console.error('   | ' + l);
+      process.exit(2);
+    }
+  } catch (err) {
+    console.error(`❌ Gagal ekstrak berkas: ${err.message}`);
+    process.exit(1);
+  }
   process.exit(0);
 }
 

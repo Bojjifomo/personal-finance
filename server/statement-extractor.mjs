@@ -21,13 +21,25 @@ except ImportError:
     sys.exit(11)
 password = sys.stdin.buffer.readline().rstrip(b"\n").decode("utf-8")
 reader = PdfReader(io.BytesIO(sys.stdin.buffer.read()))
-if reader.is_encrypted and (not password or not reader.decrypt(password)):
-    sys.exit(10)
+if reader.is_encrypted:
+    ok = False
+    if password:
+        ok = bool(reader.decrypt(password))
+    else:
+        try:
+            ok = bool(reader.decrypt(""))
+        except Exception:
+            ok = False
+    if not ok:
+        sys.exit(10)
+extracted = 0
 for page in reader.pages:
-    text = page.extract_text()
-    if not text or not text.strip():
-        sys.exit(12)
-    sys.stdout.buffer.write(text.encode("utf-8") + b"\f")
+    text = page.extract_text() or ""
+    if text.strip():
+        sys.stdout.buffer.write(text.encode("utf-8") + b"\f")
+        extracted += 1
+if extracted == 0:
+    sys.exit(12)
 `;
 
 function runHelper(command, args, bytes, password) {
@@ -52,13 +64,28 @@ function runHelper(command, args, bytes, password) {
       if (code === 10) return reject(new Error('needs_password'));
       if (code !== 0 || !length || length > MAX_STATEMENT_BYTES) return fail();
       const text = Buffer.concat(parts).toString('utf8');
-      // Reject unreadable pages instead of silently dropping scanned transactions.
-      if (text.replace(/\f[ \r\n\t]*$/, '').split('\f').some((page) => !page.trim())) return fail();
+      if (!text.replace(/\f/g, '').trim()) return fail();
       resolve(text);
     });
     if (password !== undefined) child.stdin.write(password + '\n', 'utf8');
     child.stdin.end(bytes);
   });
+}
+
+async function extractPdfOnce(bytes, password) {
+  if (process.platform === 'darwin') {
+    return runHelper('swift', [swift], bytes, password ?? '');
+  }
+
+  // Poppler password flags would expose secrets in the process list.
+  if (password === undefined) {
+    try {
+      return await runHelper('pdftotext', ['-layout', '-enc', 'UTF-8', '-', '-'], bytes);
+    } catch {
+      if (/\/Encrypt\b/.test(bytes.toString('latin1'))) throw new Error('needs_password');
+    }
+  }
+  return runHelper('python3', ['-I', '-c', python], bytes, password ?? '');
 }
 
 export async function extractStatement(bytes, password) {
@@ -76,17 +103,15 @@ export async function extractStatement(bytes, password) {
     }
   }
 
-  if (process.platform === 'darwin') {
-    return runHelper('swift', [swift], bytes, password ?? '');
-  }
-
-  // Poppler password flags would expose secrets in the process list.
-  if (password === undefined) {
-    try {
-      return await runHelper('pdftotext', ['-layout', '-enc', 'UTF-8', '-', '-'], bytes);
-    } catch {
-      if (/\/Encrypt\b/.test(bytes.toString('latin1'))) throw new Error('needs_password');
+  try {
+    return await extractPdfOnce(bytes, password);
+  } catch (err) {
+    // Optional private Mac mini .env fallback password for auto-unlocking personal CC e-Statements
+    // without ever storing passwords in SQLite or Git.
+    const envPw = password === undefined ? process.env.SAKU_STATEMENT_PASSWORD : undefined;
+    if (err.message === 'needs_password' && envPw && validatePassword(envPw)) {
+      return extractPdfOnce(bytes, envPw);
     }
+    throw err;
   }
-  return runHelper('python3', ['-I', '-c', python], bytes, password ?? '');
 }

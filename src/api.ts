@@ -192,9 +192,26 @@ function statement<T>(path: string, method = 'GET', payload?: unknown) {
 }
 
 type ImportResult = { import: BankImport; duplicate: boolean };
+function fileToBase64(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Berkas tidak dapat dibaca.'));
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.readAsDataURL(file);
+  });
+}
 export const statements = {
   imports: () => statement<{ imports: BankImport[] }>('imports'),
-  upload: (file: File) => statement<ImportResult>('import', 'POST', file),
+  upload: async (file: File, options?: { password?: string; period?: string }) => {
+    if (options?.password || options?.period) {
+      return statement<ImportResult>('import', 'POST', {
+        data: await fileToBase64(file),
+        password: options.password || undefined,
+        period: options.period || undefined,
+      });
+    }
+    return statement<ImportResult>('import', 'POST', file);
+  },
   retry: (id: number, action: 'unlock' | 'period', payload: {
     password?: string; period?: string; data?: string;
   }) => statement<ImportResult>(`imports/${id}/${action}`, 'POST', payload),
