@@ -10,7 +10,7 @@
   /* Ink & Hierarchy */
   --ink: #18181B;
   --ink-2: #52525B;
-  --ink-3: #85858F;
+  --ink-3: #5D5D67;
 
   /* Brand Forest Emerald */
   --brand: #0F5C4D;
@@ -19,11 +19,11 @@
   --brand-ink: #0B463A;
 
   /* Traffic-Light Semantic Tokens (mirrors Google Sheet SPARKLINE thresholds) */
-  --safe: #15803D;
+  --safe: #116B35;
   --safe-soft: #E5F6EB;
   --safe-bar: #16A34A;
 
-  --warn: #B45309;
+  --warn: #96430A;
   --warn-soft: #FEF3C7;
   --warn-bar: #D97706;
 
@@ -32,7 +32,7 @@
   --over-bar: #E11D48;
 
   /* Wants / Impulse Accent */
-  --wants: #C2410C;
+  --wants: #A4380A;
   --wants-soft: #FFEDD5;
 
   /* Elevation & Radius */
@@ -1332,4 +1332,118 @@ textarea {
 @keyframes slideUp {
   from { transform: translateY(28px); opacity: 0.7; }
   to { transform: translateY(0); opacity: 1; }
+}
+
+/* Statement review and shared mobile controls */
+.statement-pill, .statement-pending, .statement-row, .statement-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.statement-row, .statement-line {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.statement-row { justify-content: space-between; }
+.statement-line > .btn { flex: 1 0 auto; }
+.statement-pill {
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  color: white;
+  background: var(--brand);
+  font-weight: 700;
+  gap: 7px;
+}
+.statement-count {
+  padding: 3px 7px;
+  min-width: 24px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+  font-weight: 800;
+}
+.statement-pending {
+  text-align: left;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+.statement-pending span { display: block; }
+.statement-pending > span { flex: 1; }
+.statement-pending strong { font-size: 15px; }
+.statement-lanes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--surface-muted);
+  padding: 4px;
+  border-radius: var(--radius-md);
+}
+.statement-lanes .btn { padding: 4px; }
+.statement-lanes [aria-pressed=true] {
+  background: var(--surface);
+  color: var(--brand);
+  box-shadow: var(--shadow-card);
+}
+.statements summary {
+  line-height: 44px;
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 14px;
+}
+.statement-raw {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  background: var(--surface-subtle);
+  padding: 12px;
+  border-radius: 12px;
+}
+.review-item fieldset {
+  min-width: 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  padding: 12px 0 0;
+  margin: 0;
+}
+.review-item label:not(.field) { display: flex; align-items: center; gap: 6px; }
+.review-item input[type=checkbox] {
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  appearance: none;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.review-item input[type=checkbox]::after {
+  content: '';
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--ink-2);
+  border-radius: 6px;
+  text-align: center;
+  font-weight: 700;
+}
+.review-item input[type=checkbox]:checked::after {
+  content: '✓';
+  background: var(--brand);
+  color: white;
+}
+.statements { font-size: 14px; }
+.statements .chip { white-space: normal; overflow-wrap: anywhere; }
+.statements .btn:disabled { opacity: 1; background: var(--surface-muted); color: var(--ink-2); }
+.statements .offline-banner { position: sticky; top: var(--safe-top); z-index: 10; }
+.main-column, .statements .field, .statements input, .statements select { min-width: 0; }
+input::placeholder, textarea::placeholder { color: var(--ink-3); opacity: 1; }
+.month-btn, .icon-btn, .chip, .btn, .rail-nav-btn { min-width: 44px; min-height: 44px; }
+.section-head { flex-wrap: wrap; }
+@media (min-width: 860px) {
+  .statement-pill { display: none; }
+}
+@media (max-width: 639px) {
+  .top-header { flex-wrap: wrap; }
+  .header-controls { justify-content: space-between; width: 100%; }
+  .statement-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .statements .card { padding: 16px; }
+  .statements .statement-row > .btn:only-of-type { flex-grow: 1; }
 }

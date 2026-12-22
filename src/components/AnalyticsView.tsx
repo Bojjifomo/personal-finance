@@ -76,6 +76,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
 
   return (
     <div className="stack-16">
+      <section className="card stack-12">
+        <h2 className="section-title">Pengeluaran berulang · BCA</h2>
+        <div className="section-meta">
+          {report.recurring.length
+            ? 'Estimasi per bulan dari transaksi yang disetujui. Prediksi tidak menambah total pengeluaran.'
+            : 'Belum ada tagihan serupa dari merchant yang sama dalam dua bulan berbeda.'}
+        </div>
+        {report.recurring.map((charge) => (
+          <div key={charge.merchantKey + charge.account} className="statement-row">
+            <div>
+              <strong>{charge.merchantName}</strong>
+              <div className="section-meta">{charge.account} · {charge.monthsObserved} bulan</div>
+              <div className="section-meta">Perkiraan berikutnya {charge.expectedNextDate}</div>
+            </div>
+            <strong className="num">{formatRp(charge.typicalAmountIdr)}</strong>
+          </div>
+        ))}
+      </section>
       {/* Chart 1: Daily Cumulative Burn-Down / Pace Curve */}
       <section className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 12 }}>

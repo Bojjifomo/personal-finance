@@ -208,3 +208,10 @@ export function CategoryIcon({ name, size = 17 }: { name: string; size?: number 
       );
   }
 }
+
+export const IconStatement: React.FC<IconProps> = ({ size = 20, className }) => (
+  <svg {...base(size, className)} aria-hidden="true">
+    <path d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21Z" />
+    <path d="M9 8h6M9 12h6" />
+  </svg>
+);

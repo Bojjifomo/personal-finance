@@ -430,7 +430,18 @@ async function callOpenAi(prompt, settings) {
 }
 
 export async function generateAiReview(db, monthKey, requestedProvider) {
-  const report = getMonthlyReport(db, monthKey);
+  // Read the ledger and its bank provenance in one snapshot. A concurrent
+  // deletion must not remove a privacy flag after totals have been read.
+  let report;
+  db.exec('SAVEPOINT coach_report');
+  try {
+    report = getMonthlyReport(db, monthKey);
+  } catch (error) {
+    db.exec('ROLLBACK TO coach_report');
+    throw error;
+  } finally {
+    db.exec('RELEASE coach_report');
+  }
   const settings = getSettings(db);
   const local = buildLocalCoachSummary(report, settings);
   const provider = requestedProvider || settings.ai_provider || 'local';
@@ -438,7 +449,11 @@ export async function generateAiReview(db, monthKey, requestedProvider) {
   let result = local;
   let fallbackNotice = null;
 
-  if (provider !== 'local' && report.summary.txCount > 0) {
+  // The six-month report can contain bank data even in a manual-only month.
+  // Gate before building any prompt, including explicit provider overrides.
+  if (provider !== 'local' && report.hasStatementData) {
+    fallbackNotice = 'Laporan mencakup mutasi bank. Analisis dilakukan di Saku secara lokal.';
+  } else if (provider !== 'local' && report.summary.txCount > 0) {
     try {
       const prompt = buildLlmPrompt(report, local, settings);
       let llmOut;
