@@ -1,21 +1,28 @@
 import React, { useState } from 'react';
-import type { MonthlyReport } from '../types';
-import { formatRp } from '../utils/format';
+import type { CashflowLabData, MonthlyReport } from '../types';
+import { formatDateHeading, formatRp } from '../utils/format';
+import { CashflowLab } from './CashflowLab';
 
 interface AnalyticsViewProps {
   report: MonthlyReport;
+  lab: CashflowLabData | null;
+  onStatements: () => void;
+  onUpdated: (message: string) => void;
   onSelectCategory: (categoryId: number) => void;
   onRecategorize?: (txId: number, categoryId: number, asSecondary?: boolean) => Promise<void>;
 }
 
-export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCategory, onRecategorize }) => {
+export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
+  report, lab, onSelectCategory, onRecategorize, onStatements, onUpdated,
+}) => {
   const { summary, categories, dailySeries, trend, behavior, descriptionInsights } = report;
+  const mismatches = descriptionInsights?.mismatchSuggestions ?? [];
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
-  const [selectedDonutIdx, setSelectedDonutIdx] = useState<number | null>(null);
   const [fixingTxId, setFixingTxId] = useState<number | null>(null);
 
   // 1. Burn-Down / Pace Curve SVG geometry
-  const W = 560;
+  // Draw close to the rendered width so axis labels stay readable on iPhone.
+  const W = window.innerWidth < 860 ? 340 : 760;
   const H = 200;
   const padL = 12;
   const padR = 12;
@@ -53,47 +60,23 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
       ? dailySeries.find((d) => d.day === selectedDay)
       : actualPoints[actualPoints.length - 1] || dailySeries[0];
 
-  // 2. Donut Chart data (Categories with spending > 0)
-  const spentCats = categories.filter((c) => c.spent > 0).sort((a, b) => b.spent - a.spent);
-  const donutRadius = 64;
-  const donutCirc = 2 * Math.PI * donutRadius;
-  let runningOffset = 0;
-  const donutSegments = spentCats.map((c) => {
-    const frac = summary.totalSpent > 0 ? c.spent / summary.totalSpent : 0;
-    const len = frac * donutCirc;
-    const seg = { ...c, frac, len, offset: runningOffset };
-    runningOffset += len;
-    return seg;
-  });
-  const activeDonut = selectedDonutIdx !== null ? donutSegments[selectedDonutIdx] : null;
-
-  // 3. 6-Month Trend geometry
+  // 2. 6-Month Trend geometry
   const maxTrend = Math.max(1, ...trend.map((t) => Math.max(t.budgeted, t.spent))) * 1.12;
 
-  // 4. Day of week max
+  // 3. Day of week max
   const maxDow = Math.max(1, ...behavior.dayOfWeek.map((d) => d.total));
   const maxTime = Math.max(1, ...behavior.timeOfDay.map((t) => t.total));
 
   return (
     <div className="stack-16">
-      <section className="card stack-12">
-        <h2 className="section-title">Pengeluaran berulang · BCA</h2>
-        <div className="section-meta">
-          {report.recurring.length
-            ? 'Estimasi per bulan dari transaksi yang disetujui. Prediksi tidak menambah total pengeluaran.'
-            : 'Belum ada tagihan serupa dari merchant yang sama dalam dua bulan berbeda.'}
-        </div>
-        {report.recurring.map((charge) => (
-          <div key={charge.merchantKey + charge.account} className="statement-row">
-            <div>
-              <strong>{charge.merchantName}</strong>
-              <div className="section-meta">{charge.account} · {charge.monthsObserved} bulan</div>
-              <div className="section-meta">Perkiraan berikutnya {charge.expectedNextDate}</div>
-            </div>
-            <strong className="num">{formatRp(charge.typicalAmountIdr)}</strong>
-          </div>
-        ))}
-      </section>
+      {lab ? (
+        <>
+          <CashflowLab lab={lab} onUpdated={onUpdated} />
+          <LeakRadar leaks={lab.leaks} />
+          <MonthlyClose lab={lab} onStatements={onStatements} />
+        </>
+      ) : <div className="card empty-card">Memuat analisis arus kas…</div>}
+
       {/* Chart 1: Daily Cumulative Burn-Down / Pace Curve */}
       <section className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 12 }}>
@@ -125,7 +108,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
             return (
               <g key={f}>
                 <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="#EAE7DF" strokeDasharray="3 4" />
-                <text x={padL + 2} y={y - 4} fontSize="10" fill="#85858F" fontWeight="600">
+                <text x={padL + 2} y={y - 4} fontSize="11.5" fill="#5D5D67" fontWeight="600">
                   {formatRp(maxY * f, true)}
                 </text>
               </g>
@@ -182,8 +165,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
               x={xForDay(day)}
               y={H - 6}
               textAnchor="middle"
-              fontSize="10.5"
-              fill="#85858F"
+              fontSize="11.5"
+              fill="#5D5D67"
               fontWeight="600"
             >
               {day}
@@ -207,164 +190,91 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
         </div>
       </section>
 
-      {/* Chart 2 & 3: Donut Share + Needs/Wants Split */}
-      <div className="grid-2" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))' }}>
-        <section className="card">
-          <h2 className="section-title">Distribusi Realisasi per Pos</h2>
-          <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
-            Tap segmen untuk cek porsi tiap pos
-          </div>
+      {/* Chart 2: 6-Month Spending Trend (mirrors Snapshot sheet) */}
+      <section className="card">
+        <h2 className="section-title">Tren Pengeluaran 6 Bulan</h2>
+        <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
+          Perbandingan total spending vs porsi impulsif per bulan
+        </div>
 
-          {donutSegments.length === 0 ? (
-            <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--ink-3)', fontSize: 13 }}>
-              Belum ada spending bulan ini.
-            </div>
-          ) : (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap', justifyContent: 'center' }}>
-              <svg width="164" height="164" viewBox="0 0 164 164">
-                <g transform="rotate(-90 82 82)">
-                  {donutSegments.map((seg, i) => (
-                    <circle
-                      key={seg.id}
-                      cx="82"
-                      cy="82"
-                      r={donutRadius}
-                      fill="none"
-                      stroke={seg.color}
-                      strokeWidth={selectedDonutIdx === i ? 24 : 20}
-                      strokeDasharray={`${Math.max(1, seg.len - 2)} ${donutCirc}`}
-                      strokeDashoffset={-seg.offset}
-                      style={{ cursor: 'pointer', transition: 'stroke-width 150ms ease' }}
-                      onClick={() => setSelectedDonutIdx(selectedDonutIdx === i ? null : i)}
+        <div style={{ display: 'grid', gridTemplateColumns: `repeat(${trend.length}, 1fr)`, gap: 8, alignItems: 'end', height: 170, paddingTop: 18 }}>
+          {trend.map((t) => {
+            const spentH = Math.round((t.spent / maxTrend) * 124);
+            const budgetH = Math.round((t.budgeted / maxTrend) * 124);
+            const impH = Math.round((t.impulsive / maxTrend) * 124);
+            const isSelected = t.monthKey === report.monthKey;
+
+            return (
+              <div key={t.monthKey} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                <div className="num" style={{ fontSize: 11.5, fontWeight: 700, color: isSelected ? 'var(--ink)' : 'var(--ink-3)' }}>
+                  {t.spent > 0 ? formatRp(t.spent, true).replace('Rp ', '') : '0'}
+                </div>
+                <div style={{ position: 'relative', width: '100%', maxWidth: 36, height: 124, display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
+                  {/* Budget marker line */}
+                  {t.budgeted > 0 && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        bottom: budgetH,
+                        left: -2,
+                        right: -2,
+                        height: 2,
+                        background: '#D5D0C3',
+                        borderRadius: 2,
+                      }}
+                      title={`Budget: ${formatRp(t.budgeted)}`}
                     />
-                  ))}
-                </g>
-                <text x="82" y="77" textAnchor="middle" fontSize="11" fill="#85858F" fontWeight="700">
-                  {activeDonut ? activeDonut.name.slice(0, 14) : 'Total'}
-                </text>
-                <text x="82" y="96" textAnchor="middle" fontSize="14.5" fill="#18181B" fontWeight="800">
-                  {activeDonut ? formatRp(activeDonut.spent, true) : formatRp(summary.totalSpent, true)}
-                </text>
-              </svg>
-
-              <div style={{ flex: 1, minWidth: 140 }} className="stack-12">
-                {donutSegments.slice(0, 6).map((seg, i) => (
-                  <button
-                    key={seg.id}
-                    type="button"
-                    onClick={() => setSelectedDonutIdx(selectedDonutIdx === i ? null : i)}
+                  )}
+                  {/* Total bar */}
+                  <div
                     style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      fontSize: 12.5,
-                      textAlign: 'left',
-                      fontWeight: selectedDonutIdx === i ? 800 : 600,
+                      width: '100%',
+                      height: Math.max(t.spent > 0 ? 6 : 2, spentH),
+                      background: isSelected ? '#0F5C4D' : '#CBD5CE',
+                      borderRadius: '8px 8px 4px 4px',
+                      position: 'relative',
+                      overflow: 'hidden',
+                      transition: 'height 320ms ease',
                     }}
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                      <span className="legend-dot" style={{ background: seg.color, flexShrink: 0 }} />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {seg.name}
-                      </span>
-                    </span>
-                    <span className="num" style={{ color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
-                      {(seg.frac * 100).toFixed(0)}%
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Chart 3: 6-Month Spending Trend (mirrors Snapshot sheet) */}
-        <section className="card">
-          <h2 className="section-title">Tren Pengeluaran 6 Bulan</h2>
-          <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
-            Perbandingan total spending vs porsi impulsif per bulan
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: `repeat(${trend.length}, 1fr)`, gap: 8, alignItems: 'end', height: 170, paddingTop: 18 }}>
-            {trend.map((t) => {
-              const spentH = Math.round((t.spent / maxTrend) * 124);
-              const budgetH = Math.round((t.budgeted / maxTrend) * 124);
-              const impH = Math.round((t.impulsive / maxTrend) * 124);
-              const isSelected = t.monthKey === report.monthKey;
-
-              return (
-                <div key={t.monthKey} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
-                  <div className="num" style={{ fontSize: 10.5, fontWeight: 700, color: isSelected ? 'var(--ink)' : 'var(--ink-3)' }}>
-                    {t.spent > 0 ? formatRp(t.spent, true).replace('Rp ', '') : '0'}
-                  </div>
-                  <div style={{ position: 'relative', width: '100%', maxWidth: 36, height: 124, display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
-                    {/* Budget marker line */}
-                    {t.budgeted > 0 && (
+                    {/* Impulsive inner stack */}
+                    {t.impulsive > 0 && (
                       <div
                         style={{
                           position: 'absolute',
-                          bottom: budgetH,
-                          left: -2,
-                          right: -2,
-                          height: 2,
-                          background: '#D5D0C3',
-                          borderRadius: 2,
+                          bottom: 0,
+                          left: 0,
+                          right: 0,
+                          height: Math.min(spentH, Math.max(4, impH)),
+                          background: '#C2410C',
+                          opacity: isSelected ? 0.92 : 0.65,
                         }}
-                        title={`Budget: ${formatRp(t.budgeted)}`}
                       />
                     )}
-                    {/* Total bar */}
-                    <div
-                      style={{
-                        width: '100%',
-                        height: Math.max(t.spent > 0 ? 6 : 2, spentH),
-                        background: isSelected ? '#0F5C4D' : '#CBD5CE',
-                        borderRadius: '8px 8px 4px 4px',
-                        position: 'relative',
-                        overflow: 'hidden',
-                        transition: 'height 320ms ease',
-                      }}
-                    >
-                      {/* Impulsive inner stack */}
-                      {t.impulsive > 0 && (
-                        <div
-                          style={{
-                            position: 'absolute',
-                            bottom: 0,
-                            left: 0,
-                            right: 0,
-                            height: Math.min(spentH, Math.max(4, impH)),
-                            background: '#C2410C',
-                            opacity: isSelected ? 0.92 : 0.65,
-                          }}
-                        />
-                      )}
-                    </div>
-                  </div>
-                  <div style={{ fontSize: 11.5, fontWeight: isSelected ? 800 : 600, color: isSelected ? 'var(--ink)' : 'var(--ink-3)' }}>
-                    {t.label}
                   </div>
                 </div>
-              );
-            })}
-          </div>
+                <div style={{ fontSize: 11.5, fontWeight: isSelected ? 800 : 600, color: isSelected ? 'var(--ink)' : 'var(--ink-3)' }}>
+                  {t.label}
+                </div>
+              </div>
+            );
+          })}
+        </div>
 
-          <div className="chart-legend">
-            <span className="legend-item">
-              <span className="legend-dot" style={{ background: '#0F5C4D' }} /> Total Spending
-            </span>
-            <span className="legend-item">
-              <span className="legend-dot" style={{ background: '#C2410C' }} /> Porsi Impulsif
-            </span>
-            <span className="legend-item">
-              <span className="legend-dot" style={{ background: '#D5D0C3' }} /> Batas Budget
-            </span>
-          </div>
-        </section>
-      </div>
+        <div className="chart-legend">
+          <span className="legend-item">
+            <span className="legend-dot" style={{ background: '#0F5C4D' }} /> Total Spending
+          </span>
+          <span className="legend-item">
+            <span className="legend-dot" style={{ background: '#C2410C' }} /> Porsi Impulsif
+          </span>
+          <span className="legend-item">
+            <span className="legend-dot" style={{ background: '#D5D0C3' }} /> Batas Budget
+          </span>
+        </div>
+      </section>
 
-      {/* Chart 4: Allocation vs Realization Comparison by Pos */}
+      {/* Chart 3: Allocation vs Realization Comparison by Pos */}
       <section className="card">
         <h2 className="section-title">Alokasi vs Realisasi per Pos</h2>
         <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
@@ -380,7 +290,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
                 key={c.id}
                 type="button"
                 onClick={() => onSelectCategory(c.id)}
-                style={{ width: '100%', textAlign: 'left' }}
+                style={{ width: '100%', minHeight: 44, textAlign: 'left' }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 4 }}>
                   <span style={{ fontWeight: 700 }}>
@@ -400,7 +310,99 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
         </div>
       </section>
 
-      {/* Chart 5: Behavioral & Impulse Patterns (Day-of-Week, Time-of-Day, Triggers, Latte Leaks) */}
+      {/* Category audit: shown only when there is something to act on */}
+      {mismatches.length > 0 && (
+      <section className="card">
+        <h2 className="section-title">Audit Kesesuaian Kategori</h2>
+        <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
+          Otomatis cek apakah keterangan transaksimu sudah masuk pos yang tepat
+        </div>
+
+          <div className="stack-12" style={{ gap: 10 }}>
+            {mismatches.map((m) => (
+              <div
+                key={m.txId}
+                style={{
+                  padding: '11px 12px',
+                  borderRadius: 13,
+                  background: 'var(--surface-subtle)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>{m.description}</strong>
+                  <span className="num" style={{ fontSize: 13, fontWeight: 800, whiteSpace: 'nowrap' }}>
+                    {formatRp(m.amount, true)}
+                  </span>
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 3 }}>
+                  Saat ini: <strong>{m.currentCategoryName}</strong> → Saran:{' '}
+                  <strong style={{ color: 'var(--brand)' }}>{m.suggestedCategoryName}</strong>
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2 }}>{m.reason}</div>
+                {onRecategorize && (
+                  <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      style={{ fontSize: 12 }}
+                      disabled={fixingTxId === m.txId}
+                      onClick={async () => {
+                        setFixingTxId(m.txId);
+                        try {
+                          await onRecategorize(m.txId, m.suggestedCategoryId, false);
+                        } finally {
+                          setFixingTxId(null);
+                        }
+                      }}
+                    >
+                      Pindahkan ke {m.suggestedCategoryName}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ fontSize: 12 }}
+                      disabled={fixingTxId === m.txId}
+                      onClick={async () => {
+                        setFixingTxId(m.txId);
+                        try {
+                          await onRecategorize(m.txId, m.suggestedCategoryId, true);
+                        } finally {
+                          setFixingTxId(null);
+                        }
+                      }}
+                    >
+                      + Jadikan Pos ke-2
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+      </section>
+      )}
+
+      <details className="card lab-details">
+        <summary>Pola hari, pemicu & tagihan berulang</summary>
+        <div className="stack-16">
+      <section className="card stack-12">
+        <h2 className="section-title">Pengeluaran berulang · BCA</h2>
+        <div className="section-meta">
+          {report.recurring.length
+            ? 'Estimasi per bulan dari transaksi yang disetujui. Prediksi tidak menambah total pengeluaran.'
+            : 'Belum ada tagihan serupa dari merchant yang sama dalam dua bulan berbeda.'}
+        </div>
+        {report.recurring.map((charge) => (
+          <div key={charge.merchantKey + charge.account} className="statement-row">
+            <div>
+              <strong>{charge.merchantName}</strong>
+              <div className="section-meta">{charge.account} · {charge.monthsObserved} bulan</div>
+              <div className="section-meta">Perkiraan berikutnya {charge.expectedNextDate}</div>
+            </div>
+            <strong className="num">{formatRp(charge.typicalAmountIdr)}</strong>
+          </div>
+        ))}
+      </section>
       <div className="grid-2" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))' }}>
         <section className="card">
           <h2 className="section-title">Pola Hari & Jam Rawan Belanja</h2>
@@ -443,6 +445,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
 
           {/* Time of day horizontal bars */}
           <div className="stack-12" style={{ gap: 8, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+            <div className="section-meta">Jam hanya dari catatan manual. Statement bank tidak memuat jam.</div>
             {behavior.timeOfDay.map((t) => (
               <div key={t.bucket} style={{ fontSize: 12.5 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
@@ -463,9 +466,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
         </section>
 
         <section className="card">
-          <h2 className="section-title">Pemicu Impulsif & Bocor Halus</h2>
+          <h2 className="section-title">Pemicu Impulsif</h2>
           <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
-            Identifikasi transaksi kecil berulang & pemicu emosi
+            Dari transaksi yang kamu tandai impulsif
           </div>
 
           {behavior.triggers.length === 0 ? (
@@ -487,173 +490,129 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ report, onSelectCa
               ))}
             </div>
           )}
-
-          {behavior.latteLeaks.length > 0 && (
-            <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-              <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--ink-3)', marginBottom: 8 }}>
-                BOCOR HALUS (TRANSAKSI KECIL ≤ Rp 125rb BERULANG)
-              </div>
-              <div className="stack-12" style={{ gap: 8 }}>
-                {behavior.latteLeaks.map((l) => (
-                  <div key={l.category} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-                    <span>
-                      <strong>{l.category}</strong> · {l.count}x (rata-rata {formatRp(l.avgAmount, true)})
-                    </span>
-                    <strong className="num">{formatRp(l.amount, true)}</strong>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </section>
       </div>
-
-      {/* Chart 6: Analisa Keterangan & Audit Kesesuaian Kategori */}
-      {descriptionInsights && (
-        <div className="grid-2" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))' }}>
-          <section className="card">
-            <h2 className="section-title">Analisa Keterangan (Kata Kunci Teratas)</h2>
-            <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
-              Pola merchant & item yang paling sering muncul di keterangan spending-mu
-            </div>
-
-            {descriptionInsights.topKeywords.length === 0 ? (
-              <div style={{ fontSize: 13, color: 'var(--ink-3)' }}>
-                Belum cukup variasi keterangan bulan ini untuk dipetakan.
-              </div>
-            ) : (
-              <div className="stack-12" style={{ gap: 9 }}>
-                {descriptionInsights.topKeywords.slice(0, 7).map((kw) => (
-                  <div
-                    key={kw.keyword}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 10,
-                      padding: '8px 11px',
-                      borderRadius: 12,
-                      background: 'var(--surface-subtle)',
-                      border: '1px solid var(--border)',
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 13.5, fontWeight: 750, textTransform: 'capitalize' }}>
-                        {kw.keyword}{' '}
-                        <span className="num" style={{ fontSize: 11.5, color: 'var(--ink-3)', fontWeight: 650 }}>
-                          ({kw.count}x)
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--ink-3)' }}>
-                        Pos: {kw.categories.join(', ')}
-                        {kw.impulsiveCount > 0 ? ` · ${kw.impulsiveCount}x impulsif` : ''}
-                      </div>
-                    </div>
-                    <div className="num" style={{ fontWeight: 800, fontSize: 13.5, whiteSpace: 'nowrap' }}>
-                      {formatRp(kw.totalAmount, true)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {descriptionInsights.dualCategoryPairs.length > 0 && (
-              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                <div style={{ fontSize: 11.5, fontWeight: 800, color: 'var(--ink-3)', marginBottom: 8 }}>
-                  KOMBINASI 2 KATEGORI (DUAL-POS)
-                </div>
-                <div className="stack-12" style={{ gap: 6 }}>
-                  {descriptionInsights.dualCategoryPairs.map((p) => (
-                    <div key={p.pair} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
-                      <span>
-                        <strong>{p.pair}</strong> ({p.count}x)
-                      </span>
-                      <span className="num" style={{ fontWeight: 750 }}>
-                        {formatRp(p.totalAmount, true)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </section>
-
-          <section className="card">
-            <h2 className="section-title">Audit Kesesuaian Kategori</h2>
-            <div style={{ fontSize: 12.5, color: 'var(--ink-3)', marginTop: 2, marginBottom: 14 }}>
-              Otomatis cek apakah keterangan transaksimu sudah masuk pos yang tepat
-            </div>
-
-            {descriptionInsights.mismatchSuggestions.length === 0 ? (
-              <div style={{ padding: '14px 12px', borderRadius: 13, background: 'var(--safe-soft)', color: 'var(--safe)', fontSize: 13, fontWeight: 650 }}>
-                ✓ Semua keterangan transaksi bulan ini sudah cocok dengan pos kategorinya!
-              </div>
-            ) : (
-              <div className="stack-12" style={{ gap: 10 }}>
-                {descriptionInsights.mismatchSuggestions.map((m) => (
-                  <div
-                    key={m.txId}
-                    style={{
-                      padding: '11px 12px',
-                      borderRadius: 13,
-                      background: 'var(--surface-subtle)',
-                      border: '1px solid var(--border)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                      <strong style={{ fontSize: 13.5 }}>{m.description}</strong>
-                      <span className="num" style={{ fontSize: 13, fontWeight: 800, whiteSpace: 'nowrap' }}>
-                        {formatRp(m.amount, true)}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-2)', marginTop: 3 }}>
-                      Saat ini: <strong>{m.currentCategoryName}</strong> → Saran:{' '}
-                      <strong style={{ color: 'var(--brand)' }}>{m.suggestedCategoryName}</strong>
-                    </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--ink-3)', marginTop: 2 }}>{m.reason}</div>
-                    {onRecategorize && (
-                      <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          style={{ minHeight: 30, fontSize: 12 }}
-                          disabled={fixingTxId === m.txId}
-                          onClick={async () => {
-                            setFixingTxId(m.txId);
-                            try {
-                              await onRecategorize(m.txId, m.suggestedCategoryId, false);
-                            } finally {
-                              setFixingTxId(null);
-                            }
-                          }}
-                        >
-                          Pindahkan ke {m.suggestedCategoryName}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          style={{ minHeight: 30, fontSize: 12 }}
-                          disabled={fixingTxId === m.txId}
-                          onClick={async () => {
-                            setFixingTxId(m.txId);
-                            try {
-                              await onRecategorize(m.txId, m.suggestedCategoryId, true);
-                            } finally {
-                              setFixingTxId(null);
-                            }
-                          }}
-                        >
-                          + Jadikan Pos ke-2
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
         </div>
-      )}
+      </details>
     </div>
   );
 };
+
+function LeakRadar({ leaks: { creep, micro } }: { leaks: CashflowLabData['leaks'] }) {
+  const busiest = Math.max(1, ...micro.weekdays.map((d) => d.count));
+  return (
+    <section className="card stack-12 lab-leaks">
+      <h2 className="section-title">Radar bocor halus</h2>
+      <h3 className="lab-sub">Tiket rata-rata naik</h3>
+      {creep.status === 'found' ? creep.items.map((item) => (
+        <div className="statement-row" key={item.merchant}>
+          <div>
+            <strong>{item.merchant}</strong>
+            <div className="section-meta">
+              {formatRp(item.baselineIdr)} → {formatRp(item.recentIdr)} per kunjungan · {item.recentVisits}x dalam 45 hari
+            </div>
+          </div>
+          <span className="pill pill-warn">+{item.risePct.toFixed(0)}% · ±{formatRp(item.monthlyExtraIdr, true)}/bln</span>
+        </div>
+      )) : (
+        <p className="lab-note">{creep.status === 'clear'
+          ? 'Tidak ada merchant langganan yang tiketnya naik berarti.'
+          : 'Belum cukup data. Perlu 3 kunjungan dalam 45 hari terakhir, dibanding 3 kunjungan dari 2 bulan sebelumnya.'}</p>
+      )}
+      <h3 className="lab-sub">Transaksi kecil di bawah {formatRp(micro.thresholdIdr)}</h3>
+      <p className="lab-note">
+        {micro.count === 0 ? 'Belum ada jajan kecil bulan ini.' : <>
+          <strong className="num">{formatRp(micro.totalIdr)}</strong> dari {micro.count} transaksi, {micro.sharePct.toFixed(0)}% pengeluaran bulan ini.
+          {micro.status === 'clear' && ' Masih wajar.'}
+        </>}
+      </p>
+      {micro.status === 'found' && <>
+        {micro.merchants.map((m) => (
+          <div className="statement-row" key={m.merchant}>
+            <span><strong>{m.merchant}</strong> · {m.count}x</span>
+            <strong className="num">{formatRp(m.amountIdr)}</strong>
+          </div>
+        ))}
+        <div className="lab-week" role="img" aria-label={'Transaksi kecil per hari: ' + micro.weekdays.map((d) => `${d.label} ${d.count}`).join(', ')}>
+          {micro.weekdays.map((d) => (
+            <div key={d.label} title={`${d.label}: ${d.count}x, ${formatRp(d.amountIdr)}`}>
+              <span className="num">{d.count}</span>
+              <span className="lab-week-bar" style={{ height: Math.max(2, Math.round((d.count / busiest) * 40)) }} />
+              <span>{d.label}</span>
+            </div>
+          ))}
+        </div>
+        {micro.eveningPct !== null && <p className="lab-note">{micro.eveningPct.toFixed(0)}% catatan manual terjadi setelah pukul 19.00.</p>}
+      </>}
+    </section>
+  );
+}
+
+const closeLabels = {
+  open: ['Bulan berjalan', 'pill-neutral'],
+  blocked: ['Belum siap ditutup', 'pill-over'],
+  check: ['Cek statement', 'pill-warn'],
+  ready: ['Siap ditutup', 'pill-safe'],
+} as const;
+
+function MonthlyClose({ lab: { close, monthLabel }, onStatements }: { lab: CashflowLabData; onStatements: () => void }) {
+  const [copied, setCopied] = useState('');
+  const [label, tone] = closeLabels[close.status];
+  const json = JSON.stringify(close.fund, null, 2);
+  const queue = close.needsReview + close.autoReady;
+  const { totals } = close.fund;
+  const checks: [boolean | null, string, string][] = [
+    [queue === 0, 'Antrean statement', queue ? `${queue} transaksi · ${formatRp(close.pendingIdr)} belum tercatat` : 'Kosong untuk bulan ini'],
+    [close.waitingImports === 0, 'Berkas statement', close.waitingImports ? `${close.waitingImports} berkas menunggu password atau periode` : 'Semua sudah dibaca'],
+    ...close.coverage.map((c): [boolean | null, string, string] => [
+      c.used ? c.complete : null, c.label,
+      !c.used ? 'Belum pernah diimpor' : c.complete ? 'Mencakup sebulan penuh'
+        : `${c.coveredDays} dari ${c.totalDays} hari. ${c.missingTo === c.missingFrom ? `Belum ada ${formatDateHeading(c.missingFrom!)}` : `Ada yang kosong antara ${formatDateHeading(c.missingFrom!)} dan ${formatDateHeading(c.missingTo!)}`}`,
+    ]),
+  ];
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(json);
+      setCopied('Ringkasan disalin.');
+    } catch {
+      setCopied('Tidak dapat menyalin otomatis. Buka pratinjau JSON lalu salin teksnya.');
+    }
+  };
+  return (
+    <section className="card stack-12 lab-close">
+      <div className="statement-row">
+        <h2 className="section-title">Tutup bulan · {monthLabel}</h2>
+        <span className={`pill ${tone}`}>{label}</span>
+      </div>
+      <ul className="lab-checks">
+        {checks.map(([ok, name, detail]) => (
+          <li key={name}>
+            <span className={`lab-check ${ok ? 'ok' : ok === null ? '' : 'todo'}`} aria-hidden="true">{ok ? '✓' : ok === null ? '–' : '!'}</span>
+            <span><strong>{name}</strong><span className="section-meta">{detail}</span></span>
+          </li>
+        ))}
+      </ul>
+      {queue + close.waitingImports > 0 && <button className="btn btn-primary" onClick={onStatements}>Buka antrean</button>}
+      {close.otherMonths > 0 && <p className="lab-note">{close.otherMonths} transaksi dari bulan lain juga menunggu.</p>}
+      {close.refunds.count > 0 && (
+        <p className="lab-note">{close.refunds.count} pengembalian dana senilai {formatRp(close.refunds.totalIdr)} tidak mengurangi total pengeluaran.</p>
+      )}
+      <h3 className="lab-sub">Ringkasan untuk Fund</h3>
+      <dl className="lab-totals">
+        {([['Needs', totals.needs_idr], ['Wants', totals.wants_idr], ['Total', totals.spending_idr], ['Termasuk impulsif', totals.impulsive_idr]] as const)
+          .map(([name, value]) => <div key={name}><dt>{name}</dt><dd className="num">{formatRp(value)}</dd></div>)}
+      </dl>
+      {close.budget.sakuIdr !== close.budget.fundIdr && (
+        <p className="lab-note">
+          Budget di Fund {formatRp(close.budget.fundIdr)}, di Saku {formatRp(close.budget.sakuIdr)}. Fund ikut menghitung pos arsip dan tidak memakai batas bulanan.
+        </p>
+      )}
+      <button className="btn btn-secondary" onClick={copy}>Salin ringkasan JSON</button>
+      {copied && <div role="status">{copied}</div>}
+      <details className="lab-details">
+        <summary>Pratinjau JSON</summary>
+        <pre className="lab-json">{json}</pre>
+      </details>
+    </section>
+  );
+}

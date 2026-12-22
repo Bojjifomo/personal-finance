@@ -3,7 +3,7 @@ import { statements } from '../api';
 import type { CategoryReport, Decision, StatementDetail, StatementItem } from '../types';
 import { formatInputDots, formatRp, parseDigits } from '../utils/format';
 
-const labels: Record<string, string> = {
+export const reasonLabels: Record<string, string> = {
   low_confidence: 'Kategori belum yakin', unknown_merchant: 'Merchant belum dikenal',
   person_transfer: 'Transfer perorangan', possible_duplicate: 'Kemungkinan sudah dicatat',
   large_anomaly: 'Nominal tidak biasa', ambiguous_amount: 'Periksa nominal',
@@ -13,18 +13,21 @@ const labels: Record<string, string> = {
   self_transfer: 'Transfer sendiri', investment: 'Investasi', merchant_rule: 'Diabaikan oleh aturan',
   bank_interest: 'Bunga atau pajak bank', user_ignored: 'Diabaikan sendiri',
   totals_mismatch: 'Total mutasi berbeda dari laporan bank',
+  ewallet_topup: 'Isi saldo: bisa tercatat dua kali',
 };
 
 interface Props {
   item: StatementItem;
   categories: CategoryReport[];
   triggers: string[];
-  onUpdate: (message: string, month?: string) => void;
+  onUpdate: (message: string) => void;
   onError: (error: unknown) => void;
-  onDirty: (id: number) => void;
+  onDirty?: (id: number) => void;
+  /** In the review queue a choice is kept as a draft, and nothing is sent yet. */
+  onDecide?: (decision: Decision) => void;
 }
 
-export function StatementReviewItem({ item, categories, triggers, onUpdate, onError, onDirty }: Props) {
+export function StatementReviewItem({ item, categories, triggers, onUpdate, onError, onDirty, onDecide }: Props) {
   const [category, setCategory] = useState(item.category_id);
   const [second, setSecond] = useState(item.secondary_category_id);
   const [amount, setAmount] = useState(item.secondary_amount || 0);
@@ -46,6 +49,18 @@ export function StatementReviewItem({ item, categories, triggers, onUpdate, onEr
     }
   }, [raw, duplicate, item.id, detail, onError]);
 
+  async function restore() {
+    setBusy(true);
+    try {
+      await statements.restore(item.id, item.version);
+      onUpdate('Transaksi kembali ke Revised.');
+    } catch (err) {
+      onError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function act(action: 'ignore' | 'approve' | 'save') {
     const { id, version } = item;
     const decision: Decision = {
@@ -53,6 +68,10 @@ export function StatementReviewItem({ item, categories, triggers, onUpdate, onEr
       secondary_amount: second ? amount : 0, is_impulsive: impulsive,
       impulse_trigger: impulsive && trigger ? trigger : null,
     };
+    if (onDecide && action !== 'save') {
+      onDecide({ ...decision, action, remember, confirm_duplicate: confirmed });
+      return;
+    }
     setBusy(true);
     try {
       if (action === 'ignore') {
@@ -63,7 +82,7 @@ export function StatementReviewItem({ item, categories, triggers, onUpdate, onEr
         onUpdate('Pilihan tersimpan. Transaksi belum disetujui.');
       } else {
         await statements.commit([{ ...decision, remember, confirm_duplicate: confirmed }]);
-        onUpdate('Pengeluaran tercatat.', item.tx_date.slice(0, 7));
+        onUpdate('Pengeluaran tercatat.');
       }
     } catch (err) {
       onError(err);
@@ -83,7 +102,7 @@ export function StatementReviewItem({ item, categories, triggers, onUpdate, onEr
       </div>
       <div className="chip-wrap">
         {item.reasons.map((code) => (
-          <span key={code} className="pill pill-warn">{labels[code] || code.replaceAll('_', ' ')}</span>
+          <span key={code} className="pill pill-warn">{reasonLabels[code] || code.replaceAll('_', ' ')}</span>
         ))}
         {item.status === 'auto_ready' && <span className="pill pill-safe">{Math.round(item.confidence * 100)}% yakin</span>}
         {item.status === 'committed' && item.transaction_id === null && <span className="pill pill-neutral">Catatan dihapus</span>}
@@ -95,8 +114,11 @@ export function StatementReviewItem({ item, categories, triggers, onUpdate, onEr
         {!editing && category && <strong>{categories.find((c) => c.id === category)?.name}</strong>}
         {pending && !editing && <button className="btn btn-soft" onClick={() => {
           setEditing(true);
-          onDirty(item.id);
+          onDirty?.(item.id);
         }}>Periksa</button>}
+        {item.status === 'ignored' && item.direction === 'DB' && (
+          <button className="btn btn-soft" disabled={busy} onClick={restore}>Kembalikan</button>
+        )}
       </div>
       {raw && <div className="statement-raw">{detail?.item.raw_desc ?? 'Memuat…'}</div>}
       {pending && editing && (
@@ -148,7 +170,7 @@ export function StatementReviewItem({ item, categories, triggers, onUpdate, onEr
             <button className="btn btn-secondary" onClick={() => act('ignore')}>Bukan Living Cost</button>
             <button className="btn btn-primary" disabled={!valid} onClick={() => act('approve')}>Setujui</button>
           </div>
-          {!remember && <button className="btn btn-soft" disabled={!category || amount >= item.amount} onClick={() => act('save')}>Simpan untuk nanti</button>}
+          {!onDecide && !remember && <button className="btn btn-soft" disabled={!category || amount >= item.amount} onClick={() => act('save')}>Simpan untuk nanti</button>}
         </fieldset>
       )}
     </article>

@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import type { CategoryReport, MonthlyReport, StatementCounts, Transaction } from '../types';
+import type { CashflowLabData, CategoryReport, MonthlyReport, StatementCounts, Transaction } from '../types';
 import { formatDateHeading, formatRp } from '../utils/format';
 import { CategoryIcon, IconFlame, IconPlus, IconSpark, IconStatement, IconChevronRight } from './Icons';
 
 interface OverviewViewProps {
   report: MonthlyReport;
+  lab: CashflowLabData | null;
   counts?: StatementCounts;
   onStatements: () => void;
   onQuickAdd: (categoryId?: number) => void;
@@ -18,6 +19,7 @@ interface OverviewViewProps {
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   report,
+  lab,
   onQuickAdd,
   counts,
   onStatements,
@@ -138,7 +140,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           <div>
             <div className="stat-k">Batas Aman / Hari</div>
             <div className="stat-v num" style={{ color: summary.remainingBudget > 0 ? 'var(--brand)' : 'var(--over)' }}>
-              {formatRp(summary.dailySafeToSpend, true)}
+              {formatRp(lab?.safe?.perDayIdr ?? summary.dailySafeToSpend, true)}
             </div>
           </div>
           <div>
@@ -173,22 +175,28 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         <IconChevronRight />
       </button>
 
-      {report.isCurrentMonth && (
+      {report.isCurrentMonth && lab?.safe && (
         <section className="card stack-12">
           <h2 className="section-title">Laju pengeluaran</h2>
           <div className="grid-2">
             <div>
               <div className="section-meta">Proyeksi akhir bulan</div>
-              <strong className="num">{formatRp(report.forecast.projectedMonthEndIdr)}</strong>
+              <strong className="num">{lab.pace.projectedIdr === null ? 'Belum cukup data' : formatRp(lab.pace.projectedIdr)}</strong>
             </div>
             <div>
-              <div className="section-meta">Aman per hari hingga gajian</div>
-              <strong className="num">{report.forecast.safeDailyUntilPaydayIdr === null
-                ? 'Hari ini gajian!' : formatRp(report.forecast.safeDailyUntilPaydayIdr)}</strong>
+              <div className="section-meta">
+                Aman per hari {lab.safe.horizon === 'payday' ? 'hingga gajian' : 'hingga akhir bulan'}
+              </div>
+              <strong className="num">{formatRp(lab.safe.perDayIdr)}</strong>
             </div>
           </div>
-          {report.forecast.projectedOverrunIdr > 0 && (
-            <span className="pill pill-warn">Berpotensi melebihi batas {formatRp(report.forecast.projectedOverrunIdr)}</span>
+          {lab.pace.upcomingBillsIdr > 0 && (
+            <div className="section-meta">
+              Sisihkan {formatRp(lab.pace.upcomingBillsIdr)} untuk tagihan rutin yang belum masuk.
+            </div>
+          )}
+          {lab.pace.remainingIdr !== null && lab.pace.remainingIdr < 0 && (
+            <span className="pill pill-warn">Berpotensi melebihi batas {formatRp(-lab.pace.remainingIdr)}</span>
           )}
         </section>
       )}

@@ -2,9 +2,12 @@ import type {
   BankImport, Decision, Exclusions, MerchantRule, StatementCounts, StatementDetail, StatementItem, StatementLane,
   AiCoachReview,
   AppSettings,
+  BudgetChange,
+  CashflowLabData,
   CategorizeResult,
   MonthlyReport,
   ReceiptScanResult,
+  ReviewGroup,
   SimulationResult,
   Transaction,
 } from './types';
@@ -56,6 +59,14 @@ export const api = {
     }),
 
   getReport: (monthKey: string) => request<MonthlyReport>(`/api/report?month=${encodeURIComponent(monthKey)}`),
+
+  getCashflowLab: (monthKey: string) =>
+    request<CashflowLabData>(`/api/cashflow-lab?month=${encodeURIComponent(monthKey)}`),
+  applyNextBudgets: (monthKey: string, allocations: BudgetChange[]) =>
+    request<{ previous: { categoryId: number; allocated: number | null }[] }>('/api/cashflow-lab/budgets', {
+      method: 'POST',
+      body: JSON.stringify({ monthKey, allocations }),
+    }),
 
   getTransactions: (params: Record<string, string | number | boolean | undefined>) => {
     const qs = new URLSearchParams();
@@ -217,11 +228,14 @@ export const statements = {
   }) => statement<ImportResult>(`imports/${id}/${action}`, 'POST', payload),
   list: (status: StatementLane | 'counts') =>
     statement<{ items: StatementItem[]; counts: StatementCounts }>(`items?status=${status}`),
+  groups: () => statement<{ groups: ReviewGroup[]; counts: StatementCounts }>('groups'),
+  restore: (id: number, version: number) =>
+    statement<{ item: StatementItem }>(`items/${id}/restore`, 'POST', { version }),
   detail: (id: number) => statement<StatementDetail>(`items/${id}`),
   save: ({ id, ...payload }: Decision) =>
     statement<{ item: StatementItem }>(`items/${id}`, 'PATCH', payload),
   commit: (items: Decision[], bulk = false) =>
-    statement<{ committed: number }>(bulk ? 'approve-ready' : 'commit', 'POST', { items }),
+    statement<{ committed: number; ignored?: number }>(bulk ? 'approve-ready' : 'commit', 'POST', { items }),
   ignore: (id: number, version: number, remember: boolean) =>
     statement(`items/${id}/ignore`, 'POST', { version, remember }),
   rules: () => statement<{ rules: MerchantRule[] }>('rules'),

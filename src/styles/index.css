@@ -1405,8 +1405,8 @@ textarea {
   padding: 12px 0 0;
   margin: 0;
 }
-.review-item label:not(.field) { display: flex; align-items: center; gap: 6px; }
-.review-item input[type=checkbox] {
+:is(.review-item, .review-group) label:not(.field) { display: flex; align-items: center; gap: 6px; }
+:is(.review-item, .review-group) input[type=checkbox] {
   width: 44px;
   height: 44px;
   margin: 0;
@@ -1415,7 +1415,7 @@ textarea {
   place-items: center;
   cursor: pointer;
 }
-.review-item input[type=checkbox]::after {
+:is(.review-item, .review-group) input[type=checkbox]::after {
   content: '';
   width: 22px;
   height: 22px;
@@ -1424,7 +1424,7 @@ textarea {
   text-align: center;
   font-weight: 700;
 }
-.review-item input[type=checkbox]:checked::after {
+:is(.review-item, .review-group) input[type=checkbox]:checked::after {
   content: '✓';
   background: var(--brand);
   color: white;
@@ -1446,4 +1446,66 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); opacity: 1; }
   .statement-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .statements .card { padding: 16px; }
   .statements .statement-row > .btn:only-of-type { flex-grow: 1; }
+}
+
+/* Cashflow lab */
+.lab-note, .lab-sub { margin: 0; }
+.lab-note { font-size: 13px; line-height: 1.5; color: var(--ink-2); }
+.lab-sub { font-size: 13px; font-weight: 750; }
+.lab-note .num { white-space: nowrap; }
+.lab-leaks .lab-sub:not(:first-of-type), .lab-close .lab-sub { padding-top: 12px; border-top: 1px solid var(--border); }
+.lab-details summary { min-height: 44px; line-height: 44px; cursor: pointer; font-weight: 700; font-size: 14px; }
+.lab-details > .stack-16 { padding-top: 8px; }
+.flow-list, .lab-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.flow-bar { display: block; }
+.flow-label { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13.5px; font-weight: 650; }
+.flow-label i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 8px; }
+.flow-label small, .lab-totals small { margin-left: 6px; font-size: 12px; font-weight: 600; color: var(--ink-3); }
+.lab-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.lab-table th { text-align: left; font-weight: 650; }
+.lab-table td, .lab-table thead th:not(:first-child) { text-align: right; }
+.lab-table :is(td, th) { padding: 7px 0; border-top: 1px solid var(--border); }
+.lab-table thead th { border: 0; color: var(--ink-3); }
+.lab-totals { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; }
+.lab-totals dt { font-size: 12.5px; font-weight: 600; color: var(--ink-3); }
+.lab-totals dd { margin: 2px 0 0; font-size: 16px; font-weight: 800; }
+.lab-checks li { display: flex; gap: 10px; font-size: 13.5px; }
+.lab-checks strong { display: block; }
+.lab-check { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; font-weight: 800; background: var(--surface-muted); color: var(--ink-2); }
+.lab-check.ok { background: var(--safe-soft); color: var(--safe); }
+.lab-check.todo { background: var(--warn-soft); color: var(--warn); }
+.lab-json { margin: 0; padding: 12px; max-height: 280px; overflow: auto; font-size: 12px; font-family: var(--font-mono); background: var(--surface-subtle); border-radius: 12px; }
+.lab-week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.lab-week > div { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; min-height: 80px; }
+.lab-week-bar { width: 100%; max-width: 24px; border-radius: 4px 4px 0 0; background: #C2410C; }
+.plan-row { display: block; }
+.plan-row input { width: 100%; height: 44px; margin: 0; accent-color: var(--brand); cursor: pointer; touch-action: pan-y; }
+.lab-dialog { width: min(440px, calc(100vw - 32px)); padding: 20px; border: 0; border-radius: var(--radius-lg); color: var(--ink); background: var(--surface); }
+.lab-dialog::backdrop { background: rgba(24, 24, 27, 0.45); }
+
+/* Speed review */
+.review-group .section-title .pill { margin-left: 8px; }
+.review-group[data-active], .review-done[data-active] { outline: 2px solid var(--brand); outline-offset: 2px; }
+.review-group { scroll-margin: 16px 0 190px; }
+.statements .review-group .review-item { padding: 0; border: 0; box-shadow: none; }
+.review-group .review-item > .statement-row:first-child { display: none; }
+.review-row { border-top: 1px solid var(--border); }
+.review-done { display: flex; align-items: center; gap: 12px; }
+.review-done > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.review-bar { position: sticky; bottom: calc(var(--tabbar-h) + var(--safe-bottom) + 18px); z-index: 20; display: grid; gap: 8px; box-shadow: var(--shadow-float); }
+.review-bar progress { width: 100%; height: 6px; appearance: none; border: 0; border-radius: 99px; overflow: hidden; background: var(--surface-muted); }
+.review-bar progress::-webkit-progress-bar { background: var(--surface-muted); }
+.review-bar progress::-webkit-progress-value { background: var(--brand); }
+.review-bar progress::-moz-progress-bar { background: var(--brand); }
+.review-keys, .chip kbd { display: none; }
+kbd { display: inline-block; min-width: 20px; padding: 1px 5px; margin-right: 3px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); color: var(--ink-2); font: 700 11px var(--font-sans); text-align: center; }
+/* Messages must not cover Undo and Commit. */
+.app-shell:has(.review-bar) .toast { bottom: auto; top: calc(var(--safe-top) + 16px); }
+@media (min-width: 860px) {
+  .review-bar { bottom: 16px; }
+  .review-keys { display: block; }
+  .chip kbd { display: inline-block; }
+}
+@media (max-width: 639px) {
+  .statements .review-bar { padding: 12px 14px; }
 }

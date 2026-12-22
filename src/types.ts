@@ -218,6 +218,107 @@ export interface MonthlyReport {
   recentTransactions: Transaction[];
 }
 
+export type FlowKey = 'impulsive' | 'fixed' | 'needs' | 'wants';
+
+export interface CashflowLabData {
+  monthKey: string;
+  monthLabel: string;
+  isCurrentMonth: boolean;
+  waterfall: {
+    budgetIdr: number;
+    spentIdr: number;
+    remainingIdr: number;
+    needsIdr: number;
+    wantsIdr: number;
+    txCount: number;
+    steps: { key: FlowKey; amountIdr: number; needsIdr: number; wantsIdr: number }[];
+  };
+  pace: {
+    status: 'insufficient' | 'ok' | 'closed' | 'future';
+    startDay?: number;
+    historyMonths: number;
+    projectedIdr: number | null;
+    remainingIdr: number | null;
+    upcomingBillsIdr: number;
+  };
+  safe: { perDayIdr: number; days: number; horizon: 'month_end' | 'payday'; daysUntilPayday: number } | null;
+  rebalancer: {
+    source: 'history' | 'pace' | 'insufficient';
+    months: number;
+    targetMonth: string;
+    targetLabel: string;
+    daysInMonth: number;
+    categories: {
+      categoryId: number;
+      name: string;
+      groupType: GroupType;
+      color: string;
+      baselineIdr: number;
+      nextBudgetIdr: number;
+    }[];
+  };
+  leaks: {
+    creep: {
+      status: 'insufficient' | 'clear' | 'found';
+      items: {
+        merchant: string;
+        recentIdr: number;
+        baselineIdr: number;
+        risePct: number;
+        recentVisits: number;
+        baselineVisits: number;
+        monthlyExtraIdr: number;
+      }[];
+    };
+    micro: {
+      status: 'clear' | 'found';
+      thresholdIdr: number;
+      count: number;
+      totalIdr: number;
+      sharePct: number;
+      merchants: { merchant: string; count: number; amountIdr: number }[];
+      weekdays: { label: string; count: number; amountIdr: number }[];
+      eveningPct: number | null;
+    };
+  };
+  close: {
+    status: 'open' | 'blocked' | 'check' | 'ready';
+    needsReview: number;
+    autoReady: number;
+    pendingIdr: number;
+    otherMonths: number;
+    waitingImports: number;
+    coverage: {
+      source: StatementSource;
+      label: string;
+      used: boolean;
+      complete: boolean;
+      coveredDays: number;
+      totalDays: number;
+      missingFrom: string | null;
+      missingTo: string | null;
+    }[];
+    refunds: { count: number; totalIdr: number };
+    budget: { sakuIdr: number; fundIdr: number };
+    fund: {
+      month: string;
+      tx_count: number;
+      totals: {
+        spending_idr: number;
+        needs_idr: number;
+        wants_idr: number;
+        impulsive_idr: number;
+      };
+    };
+  };
+}
+
+export interface BudgetChange {
+  categoryId: number;
+  allocated: number | null;
+  expected: number;
+}
+
 export interface AiBoundary {
   title: string;
   value: string;
@@ -300,6 +401,7 @@ export interface StatementItem {
   version: number;
   import_id: number;
   tx_date: string;
+  direction: 'DB' | 'CR';
   posted_date: string | null;
   source_type: StatementSource;
   account: string;
@@ -321,7 +423,19 @@ export interface StatementDetail {
   candidates: Pick<Transaction, 'id' | 'date' | 'description' | 'amount' | 'account'>[];
 }
 
+export interface ReviewGroup {
+  key: string;
+  merchant_key: string;
+  source_type: StatementSource;
+  account: string;
+  total: number;
+  category_ids: number[];
+  suggested_category_id: number | null;
+  items: StatementItem[];
+}
+
 export type Decision = Pick<StatementItem, 'id' | 'version'> & {
+  action?: 'approve' | 'ignore';
   category_id?: number;
   secondary_category_id?: number | null;
   secondary_amount?: number;
