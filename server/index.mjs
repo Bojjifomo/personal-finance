@@ -6,16 +6,19 @@ import { mountStatements } from './statements.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   IMPULSE_TRIGGERS,
-  ensureMonthBudgets,
+  atomic,
   getMonthKey,
   getSettings,
   hashPin,
   initDatabase,
+  isMonthKey,
   prevMonthKey,
+  resolveMonthBudgets,
   seedDemoData,
   setSetting,
 } from './db.mjs';
 import { getMonthlyReport } from './analytics.mjs';
+import { BudgetError, applyBudgets, buildCashflowLab } from './cashflow-lab.mjs';
 import { buildLocalCoachSummary, generateAiReview, simulatePurchase } from './ai-coach.mjs';
 import { analyzeDescription } from './categorizer.mjs';
 import { scanReceipt } from './scanner.mjs';
@@ -45,10 +48,49 @@ function loadDotEnv() {
   }
 }
 
-export function createApp({ dbPath, inboxDir } = {}) {
+const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+const FREE_PIN_ATTEMPTS = 5;
+const isLoopback = (host) => /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/.test(host);
+
+/**
+ * Whether a state-changing request may proceed. Browsers attach Origin to every
+ * cross-site write; Apple Shortcuts, curl and the CLI send none and are allowed.
+ * Tailscale Serve terminates HTTPS, so compare hosts and not the scheme.
+ */
+export function isTrustedWrite(req) {
+  const { origin, host } = req.headers;
+  if (origin === undefined) return req.headers['sec-fetch-site'] !== 'cross-site';
+  let source;
+  try {
+    source = new URL(origin);
+  } catch {
+    return false; // Includes the opaque origin "null".
+  }
+  if (!['http:', 'https:'].includes(source.protocol)) return false;
+  const sameHost = (value) => {
+    try {
+      return Boolean(value) && new URL(source.protocol + '//' + value.trim()).host === source.host;
+    } catch {
+      return false;
+    }
+  };
+  if (sameHost(host)) return true;
+  // Only the local proxy may state the public name it was reached by.
+  const proxied = /^(?:::1|(?:::ffff:)?127\.)/.test(req.socket?.remoteAddress || '');
+  if (proxied && sameHost(String(req.headers['x-forwarded-host'] || '').split(',')[0])) return true;
+  // The Vite dev proxy rewrites Host. Never applies to the installed service.
+  return process.env.NODE_ENV !== 'production' && proxied && isLoopback(source.hostname);
+}
+
+export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
   loadDotEnv();
-  const { db, dbPath: resolvedDbPath } = initDatabase(dbPath);
+  const { db } = initDatabase(dbPath);
   const app = express();
+
+  app.use('/api', (req, res, next) => {
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || isTrustedWrite(req)) return next();
+    return res.status(403).json({ error: 'cross_origin', message: 'Permintaan dari situs lain ditolak.' });
+  });
 
   const json = express.json({ limit: '12mb' });
   // Parse bank payloads only after authentication, with a dedicated error boundary.
@@ -56,7 +98,16 @@ export function createApp({ dbPath, inboxDir } = {}) {
     ? next() : json(req, res, next));
 
   // In-memory session tokens for optional PIN unlock (valid while server runs)
-  const validSessions = new Set();
+  const validSessions = new Map();
+  function sessionValid(token) {
+    const expires = validSessions.get(token);
+    if (expires > clock()) return true;
+    validSessions.delete(token);
+    return false;
+  }
+  // Every client arrives through the local proxy, so the delay is shared by all of
+  // them. Sessions that are already unlocked keep working.
+  const pinGuard = { failures: 0, until: 0 };
 
   function maskSettings(s) {
     return {
@@ -74,6 +125,7 @@ export function createApp({ dbPath, inboxDir } = {}) {
       cooling_off_threshold: s.cooling_off_threshold,
       wants_cap_percent: s.wants_cap_percent,
       monthly_spending_cap: s.monthly_spending_cap,
+      micro_leak_threshold: s.micro_leak_threshold,
       has_pin: s.has_pin,
       quick_add_token: s.quick_add_token,
       impulse_triggers: IMPULSE_TRIGGERS,
@@ -83,13 +135,10 @@ export function createApp({ dbPath, inboxDir } = {}) {
 
   // Health endpoint (always open for LaunchAgent / status checks)
   app.get('/api/health', (_req, res) => {
-    const txCount = db.prepare('SELECT COUNT(*) as c FROM transactions').get().c;
     const catCount = db.prepare('SELECT COUNT(*) as c FROM categories WHERE is_archived = 0').get().c;
     res.json({
       ok: true,
       app: 'saku',
-      dbPath: resolvedDbPath,
-      transactions: txCount,
       categories: catCount,
       timestamp: new Date().toISOString(),
     });
@@ -102,7 +151,7 @@ export function createApp({ dbPath, inboxDir } = {}) {
       return res.json({ pinRequired: false, unlocked: true });
     }
     const token = req.headers['x-saku-session'];
-    return res.json({ pinRequired: true, unlocked: Boolean(token && validSessions.has(token)) });
+    return res.json({ pinRequired: true, unlocked: sessionValid(token) });
   });
 
   app.post('/api/auth/unlock', (req, res) => {
@@ -110,12 +159,22 @@ export function createApp({ dbPath, inboxDir } = {}) {
     if (!s.has_pin) {
       return res.json({ unlocked: true, token: null });
     }
+    const wait = Math.ceil((pinGuard.until - clock()) / 1000);
+    if (wait > 0) {
+      res.set('Retry-After', String(wait));
+      return res.status(429).json({ error: 'pin_locked', message: `Terlalu banyak percobaan. Coba lagi dalam ${wait} detik.` });
+    }
     const { pin } = req.body || {};
-    if (!pin || hashPin(pin) !== s.app_pin_hash) {
+    if (!pin || !crypto.timingSafeEqual(Buffer.from(hashPin(pin)), Buffer.from(s.app_pin_hash))) {
+      pinGuard.failures += 1;
+      const excess = pinGuard.failures - FREE_PIN_ATTEMPTS;
+      if (excess >= 0) pinGuard.until = clock() + Math.min(900, 30 * 2 ** Math.min(excess, 10)) * 1000;
       return res.status(401).json({ error: 'PIN salah. Coba lagi.' });
     }
     const token = crypto.randomBytes(24).toString('hex');
-    validSessions.add(token);
+    pinGuard.failures = 0;
+    for (const [old, expires] of validSessions) if (expires <= clock()) validSessions.delete(old);
+    validSessions.set(token, clock() + SESSION_MS);
     return res.json({ unlocked: true, token });
   });
 
@@ -191,7 +250,7 @@ export function createApp({ dbPath, inboxDir } = {}) {
     const s = getSettings(db);
     if (!s.has_pin) return next();
     const token = req.headers['x-saku-session'];
-    if (token && validSessions.has(token)) return next();
+    if (sessionValid(token)) return next();
     return res.status(401).json({ error: 'locked', message: 'Masukkan PIN untuk membuka Saku.' });
   });
 
@@ -204,19 +263,33 @@ export function createApp({ dbPath, inboxDir } = {}) {
     res.json(report);
   });
 
+  // Kept apart from the report, which feeds the AI coach prompt.
+  app.get('/api/cashflow-lab', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json(buildCashflowLab(db, isMonthKey(req.query.month) ? req.query.month : getMonthKey()));
+  });
+  app.post('/api/cashflow-lab/budgets', (req, res) => {
+    try {
+      res.json(applyBudgets(db, req.body));
+    } catch (err) {
+      if (!(err instanceof BudgetError)) throw err;
+      res.status(err.status).json({ error: err.code, message: err.message });
+    }
+  });
+
   // --- Categories & Monthly Budgets ---
   app.get('/api/categories', (req, res) => {
-    const monthKey = req.query.month ? String(req.query.month) : getMonthKey();
-    ensureMonthBudgets(db, monthKey);
+    const monthKey = isMonthKey(req.query.month) ? req.query.month : getMonthKey();
+    const budgets = resolveMonthBudgets(db, monthKey);
     const rows = db
       .prepare(`
-        SELECT c.*, COALESCE(mb.allocated_amount, c.default_budget) AS allocated
+        SELECT c.*
         FROM categories c
-        LEFT JOIN monthly_budgets mb ON mb.category_id = c.id AND mb.month_key = ?
         WHERE c.is_archived = 0
         ORDER BY c.group_type ASC, c.sort_order ASC, c.id ASC
       `)
-      .all(monthKey);
+      .all()
+      .map((row) => ({ ...row, allocated: budgets.get(row.id) }));
     res.json({ monthKey, categories: rows });
   });
 
@@ -244,7 +317,7 @@ export function createApp({ dbPath, inboxDir } = {}) {
           maxSort + 1
         );
       const id = Number(info.lastInsertRowid);
-      const mk = /^\d{4}-\d{2}$/.test(monthKey || '') ? monthKey : getMonthKey();
+      const mk = isMonthKey(monthKey) ? monthKey : getMonthKey();
       db.prepare('INSERT OR REPLACE INTO monthly_budgets (month_key, category_id, allocated_amount) VALUES (?, ?, ?)').run(
         mk,
         id,
@@ -276,7 +349,7 @@ export function createApp({ dbPath, inboxDir } = {}) {
         WHERE id = ?
       `).run(newName, newGroup, newColor, newIcon, newDefault, newArchived, id);
 
-      if (allocated !== undefined && /^\d{4}-\d{2}$/.test(monthKey || '')) {
+      if (allocated !== undefined && isMonthKey(monthKey)) {
         const amt = Math.max(0, Math.round(Number(allocated) || 0));
         db.prepare(`
           INSERT INTO monthly_budgets (month_key, category_id, allocated_amount, updated_at)
@@ -294,9 +367,13 @@ export function createApp({ dbPath, inboxDir } = {}) {
 
   app.post('/api/budgets/bulk', (req, res) => {
     const { monthKey, allocations } = req.body || {};
-    if (!/^\d{4}-\d{2}$/.test(monthKey || '') || !Array.isArray(allocations)) {
+    if (!isMonthKey(monthKey) || !Array.isArray(allocations)) {
       return res.status(400).json({ error: 'Format monthKey/allocations tidak valid.' });
     }
+    const known = new Set(db.prepare('SELECT id FROM categories').all().map((r) => r.id));
+    const valid = allocations.every((item) => item && known.has(Number(item.categoryId)) &&
+      Number.isSafeInteger(item.allocated) && item.allocated >= 0);
+    if (!valid) return res.status(400).json({ error: 'Alokasi harus berupa angka bulat untuk pos yang ada.' });
     const stmt = db.prepare(`
       INSERT INTO monthly_budgets (month_key, category_id, allocated_amount, updated_at)
       VALUES (?, ?, ?, datetime('now'))
@@ -304,19 +381,18 @@ export function createApp({ dbPath, inboxDir } = {}) {
       DO UPDATE SET allocated_amount = excluded.allocated_amount, updated_at = datetime('now')
     `);
     const updateDefault = db.prepare('UPDATE categories SET default_budget = ? WHERE id = ?');
-    for (const item of allocations) {
-      const amt = Math.max(0, Math.round(Number(item.allocated) || 0));
-      stmt.run(monthKey, Number(item.categoryId), amt);
-      if (item.updateDefault) {
-        updateDefault.run(amt, Number(item.categoryId));
+    atomic(db, () => {
+      for (const item of allocations) {
+        stmt.run(monthKey, Number(item.categoryId), item.allocated);
+        if (item.updateDefault) updateDefault.run(item.allocated, Number(item.categoryId));
       }
-    }
+    });
     res.json({ ok: true, count: allocations.length });
   });
 
   app.post('/api/budgets/copy-prev', (req, res) => {
     const { monthKey } = req.body || {};
-    if (!/^\d{4}-\d{2}$/.test(monthKey || '')) {
+    if (!isMonthKey(monthKey)) {
       return res.status(400).json({ error: 'monthKey tidak valid.' });
     }
     const prev = prevMonthKey(monthKey);
@@ -330,9 +406,9 @@ export function createApp({ dbPath, inboxDir } = {}) {
       ON CONFLICT(month_key, category_id)
       DO UPDATE SET allocated_amount = excluded.allocated_amount, updated_at = datetime('now')
     `);
-    for (const r of prevRows) {
-      stmt.run(monthKey, r.category_id, r.allocated_amount);
-    }
+    atomic(db, () => {
+      for (const r of prevRows) stmt.run(monthKey, r.category_id, r.allocated_amount);
+    });
     res.json({ ok: true, copiedFrom: prev, count: prevRows.length });
   });
 
@@ -599,7 +675,7 @@ export function createApp({ dbPath, inboxDir } = {}) {
   app.post('/api/ai/review', async (req, res) => {
     try {
       const { monthKey, provider } = req.body || {};
-      const mk = /^\d{4}-\d{2}$/.test(monthKey || '') ? monthKey : getMonthKey();
+      const mk = isMonthKey(monthKey) ? monthKey : getMonthKey();
       const review = await generateAiReview(db, mk, provider);
       res.json({ review });
     } catch (err) {
@@ -636,6 +712,13 @@ export function createApp({ dbPath, inboxDir } = {}) {
       'wants_cap_percent',
       'monthly_spending_cap',
     ];
+    if (body.micro_leak_threshold !== undefined) {
+      const threshold = Number(body.micro_leak_threshold);
+      if (!Number.isSafeInteger(threshold) || threshold <= 0) {
+        return res.status(400).json({ error: 'Batas transaksi kecil tidak valid.' });
+      }
+      setSetting(db, 'micro_leak_threshold', threshold);
+    }
     for (const key of allowedSimple) {
       if (body[key] !== undefined) {
         setSetting(db, key, body[key]);
@@ -831,7 +914,7 @@ export function createApp({ dbPath, inboxDir } = {}) {
   });
 
   app.post('/api/demo/seed', (req, res) => {
-    const mk = req.body?.monthKey || getMonthKey();
+    const mk = isMonthKey(req.body?.monthKey) ? req.body.monthKey : getMonthKey();
     const inserted = seedDemoData(db, mk);
     res.json({ ok: true, inserted });
   });
@@ -840,6 +923,14 @@ export function createApp({ dbPath, inboxDir } = {}) {
     const info = db.prepare('DELETE FROM transactions').run();
     db.prepare('DELETE FROM ai_reviews').run();
     res.json({ ok: true, deletedTransactions: info.changes });
+  });
+
+  // Answer in JSON. Never return stack traces, SQL or request snippets to the client.
+  app.use('/api', (err, _req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+    if (status === 500) console.error('Saku API error:', err.code || err.name);
+    return res.status(status).json({ error: status === 500 ? 'Terjadi kesalahan di server Saku.' : 'Permintaan tidak valid.' });
   });
 
   // Serve built frontend static files in production / unified mode

@@ -1,5 +1,5 @@
 import express from 'express';
-import { IMPULSE_TRIGGERS, setSetting } from './db.mjs';
+import { IMPULSE_TRIGGERS, atomic, setSetting } from './db.mjs';
 import { parseStatement } from './bca-parser.mjs';
 import { extractStatement, MAX_STATEMENT_BYTES, validatePassword } from './statement-extractor.mjs';
 import { candidates, classify, exclusions, identify, sha256 } from './statement-rules.mjs';
@@ -14,19 +14,6 @@ class RequestError extends Error {
 
 function check(value, code = 'invalid_decision', status = 422) {
   if (!value) throw new RequestError(code, status);
-}
-
-// Only synchronous ledger operations are permitted between BEGIN and COMMIT.
-function atomic(db, work) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const value = work();
-    db.exec('COMMIT');
-    return value;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
 }
 
 const publicImport = ({ file_sha256, ...metadata }) => metadata;
@@ -161,8 +148,32 @@ function learn(db, item, category = null) {
 }
 
 const assignment = 'category_id=?,secondary_category_id=?,secondary_amount=?,is_impulsive=?,impulse_trigger=?,version=version+1';
+const MAX_DECISIONS = 1000;
+
+function ignore(db, item, remember) {
+  if (remember === true) learn(db, item);
+  db.prepare("UPDATE statement_items SET status='ignored',version=version+1,reasons=? WHERE id=?")
+    .run(JSON.stringify([...item.reasons, 'user_ignored']), item.id);
+}
+
+// Outgoing rows only. Restoring never records spending: the row returns to Revised.
+function restore(db, id, version) {
+  return atomic(db, () => {
+    const item = getItem(db, id);
+    check(item.status === 'ignored' && item.version === version, 'stale_item', 409);
+    check(item.direction === 'DB', 'not_restorable');
+    const reasons = item.reasons.filter(reason => reason !== 'user_ignored');
+    if (candidates(db, item.tx_date, item.amount).length && !reasons.includes('possible_duplicate')) {
+      reasons.push('possible_duplicate');
+    }
+    db.prepare("UPDATE statement_items SET status='needs_review',version=version+1,reasons=? WHERE id=?")
+      .run(JSON.stringify(reasons), item.id);
+    return getItem(db, item.id);
+  });
+}
+
 function approve(db, decisions, bulk) {
-  check(Array.isArray(decisions) && decisions.length > 0 &&
+  check(Array.isArray(decisions) && decisions.length > 0 && decisions.length <= MAX_DECISIONS &&
     new Set(decisions.map(d => d?.id)).size === decisions.length);
   const result = atomic(db, () => {
     // Manual entries can appear between import and approval. Persist the warning
@@ -172,8 +183,14 @@ function approve(db, decisions, bulk) {
     for (const decision of decisions) {
       check(Number.isSafeInteger(decision?.id));
       const item = getItem(db, decision.id);
-      if (item.status === 'committed') continue;
+      check(decision.action === undefined || !bulk && ['approve', 'ignore'].includes(decision.action));
+      const ignoring = decision.action === 'ignore';
+      if (item.status === (ignoring ? 'ignored' : 'committed')) continue;
       editable(item, decision);
+      if (ignoring) {
+        pending.push({ item, decision, ignoring });
+        continue;
+      }
       check(item.direction === 'DB');
       check(!bulk || item.status === 'auto_ready', 'not_auto_ready', 409);
       const matches = candidates(db, item.tx_date, item.amount);
@@ -189,7 +206,13 @@ function approve(db, decisions, bulk) {
     }
     if (conflict) return null;
     let committed = 0;
-    for (const { item, decision } of pending) {
+    let ignored = 0;
+    for (const { item, decision, ignoring } of pending) {
+      if (ignoring) {
+        ignore(db, item, decision.remember);
+        ignored++;
+        continue;
+      }
       const values = selection(db, item, bulk ? {} : decision);
       const tx = db.prepare(`INSERT INTO transactions
         (date,description,amount,account,category_id,secondary_category_id,secondary_amount,is_impulsive,impulse_trigger)
@@ -200,7 +223,7 @@ function approve(db, decisions, bulk) {
         .run(...values, tx.lastInsertRowid, item.id);
       committed++;
     }
-    return { committed };
+    return ignored ? { committed, ignored } : { committed };
   });
   check(result, 'possible_duplicate', 409);
   return result;
@@ -217,6 +240,52 @@ function list(db, status) {
   const rows = db.prepare(itemQuery + ' WHERE ' + condition + ' ORDER BY s.tx_date DESC,s.id DESC')
     .all(...(status ? [status] : []));
   return { counts, items: rows.map(row => view(row)) };
+}
+
+// Rows that need individual judgement never join a batch: unknown merchants,
+// person transfers, possible duplicates, unusual amounts and restored exclusions.
+const BATCHABLE = new Set(['unknown_merchant', 'low_confidence', 'inactive_category', 'installment', 'ewallet_topup']);
+const batchable = item => item.merchant_key !== '' && item.direction === 'DB' &&
+  item.reasons.every(reason => BATCHABLE.has(reason));
+
+// Most-used categories first: this merchant's own history, then recent habits.
+// Suggest one only from that history or a shared categorizer result, never from habit alone.
+function categoryRanking(db) {
+  const active = db.prepare('SELECT id FROM categories WHERE is_archived=0 ORDER BY sort_order,id').all().map(r => r.id);
+  const recent = db.prepare(`SELECT category_id id,COUNT(*) n FROM transactions
+    WHERE date>=date((SELECT MAX(date) FROM transactions),'-90 day') GROUP BY category_id`).all();
+  const overall = new Map(recent.map(r => [r.id, r.n]));
+  const history = db.prepare(`SELECT t.category_id id,COUNT(*) n FROM transactions t
+    JOIN statement_items s ON s.transaction_id=t.id WHERE s.merchant_key=? GROUP BY t.category_id`);
+  return (merchant, items) => {
+    const own = new Map(merchant ? history.all(merchant).map(r => [r.id, r.n]) : []);
+    const score = (map, id) => map.get(id) ?? 0;
+    const ids = [...active].sort((a, b) => score(own, b) - score(own, a) || score(overall, b) - score(overall, a));
+    const shared = new Set(items.map(item => item.category_id));
+    const suggested = own.size ? ids[0] : shared.size === 1 ? items[0].category_id : null;
+    if (!active.includes(suggested) || own.size && !own.has(suggested)) return { suggested_category_id: null, category_ids: ids };
+    return { suggested_category_id: suggested, category_ids: [suggested, ...ids.filter(id => id !== suggested)] };
+  };
+}
+
+function reviewGroups(db) {
+  const { counts, items } = list(db, 'needs_review');
+  const rank = categoryRanking(db);
+  const groups = new Map();
+  for (const item of items) {
+    const batch = batchable(item);
+    const key = batch ? item.source_type + '|' + item.merchant_key : 'item|' + item.id;
+    if (!groups.has(key)) {
+      groups.set(key, { key, merchant_key: item.merchant_key, source_type: item.source_type, account: item.account,
+        total: 0, items: [] });
+    }
+    const group = groups.get(key);
+    group.items.push(item);
+    group.total += item.amount;
+  }
+  // The largest decisions first: most rows settled per tap, then most money.
+  for (const group of groups.values()) Object.assign(group, rank(group.merchant_key, group.items));
+  return { counts, groups: [...groups.values()].sort((a, b) => b.items.length - a.items.length || b.total - a.total) };
 }
 
 function validateFilter(words) {
@@ -250,6 +319,7 @@ export function mountStatements(app, db, dir) {
     res.json(await ingest(db, bytes, record.origin, req.body, record));
   });
   router.get('/items', (req, res) => res.json(list(db, req.query.status)));
+  router.get('/groups', (_req, res) => res.json(reviewGroups(db)));
   router.get('/items/:id', (req, res) => {
     const item = getItem(db, req.params.id);
     res.json({ item, candidates: candidates(db, item.tx_date, item.amount) });
@@ -265,11 +335,12 @@ export function mountStatements(app, db, dir) {
     atomic(db, () => {
       const item = getItem(db, req.params.id);
       editable(item, req.body);
-      if (req.body.remember === true) learn(db, item);
-      db.prepare("UPDATE statement_items SET status='ignored',version=version+1,reasons=? WHERE id=?")
-        .run(JSON.stringify([...item.reasons, 'user_ignored']), item.id);
+      ignore(db, item, req.body.remember);
     });
     res.json({ ok: true });
+  });
+  router.post('/items/:id/restore', (req, res) => {
+    res.json({ item: restore(db, req.params.id, req.body?.version) });
   });
   router.post('/commit', (req, res) => res.json(approve(db, req.body?.items, false)));
   router.post('/approve-ready', (req, res) => res.json(approve(db, req.body?.items, true)));

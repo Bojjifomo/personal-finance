@@ -64,6 +64,11 @@ function exclusion(source, row, identity, config) {
   return null;
 }
 
+// Loading an e-wallet is not spending by itself. If purchases made with the wallet
+// are also logged by hand, approving the top-up would count the money twice.
+const TOPUP = /\b(?:TOP[ -]?UP|ISI SALDO)\b/;
+const WALLET = /\b(?:GO-?PAY|OVO|DANA|SHOPEE ?PAY|LINK ?AJA|FLAZZ|E-?MONEY|BRIZZI|TAP ?CASH)\b/;
+
 function anomaly(db, merchant, amount, config) {
   const amounts = db.prepare("SELECT t.amount FROM transactions t JOIN statement_items s ON s.transaction_id=t.id " +
     "WHERE s.merchant_key=? ORDER BY t.date DESC LIMIT 50").all(merchant)
@@ -84,6 +89,9 @@ export function classify(db, source, row, identity, config) {
   if (transfer) reasons.push('person_transfer');
   if (candidates(db, row.date, row.amount).length) reasons.push('possible_duplicate');
   if (anomaly(db, merchant, row.amount, config)) reasons.push('large_anomaly');
+
+  // An explicit category rule records that the user already made this decision.
+  if (source === 'bca_debit' && !rule && TOPUP.test(raw) && WALLET.test(raw)) reasons.push('ewallet_topup');
 
   let category = null;
   let confidence = 0;
