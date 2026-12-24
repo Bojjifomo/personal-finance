@@ -2,7 +2,8 @@ import express from 'express';
 import { IMPULSE_TRIGGERS, atomic, setSetting } from './db.mjs';
 import { parseStatement } from './bca-parser.mjs';
 import { extractStatement, MAX_STATEMENT_BYTES, validatePassword } from './statement-extractor.mjs';
-import { candidates, classify, exclusions, identify, sha256 } from './statement-rules.mjs';
+import { candidates, classify, exclusions, identify, sha256, tidyMerchant } from './statement-rules.mjs';
+import { frames, scrub, shapes } from './activity.mjs';
 import { startInbox } from './inbox.mjs';
 
 class RequestError extends Error {
@@ -49,7 +50,36 @@ function stage(db, importId, { sourceType, rows }) {
   return duplicates;
 }
 
-async function ingest(db, bytes, origin, options = {}, previous) {
+const DATED = /^\s*['"]?\d{1,2}[/-](?:\d{1,2}|[A-Z]{3})\b/i;
+
+/** What happened to one file, described without any of its contents. */
+function describeIngest(db, { bytes, origin, text, parsed, fault, result }) {
+  const { id, status, error_code, duplicate_count, source_type } = result.import;
+  const lines = (text ?? '').split(/[\r\n\f]+/).filter((line) => line.trim());
+  const dated = lines.filter((line) => DATED.test(line));
+  const detail = {
+    asal: origin, jenis: bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? 'pdf' : 'csv',
+    sumber: source_type, hasil: result.duplicate ? 'sudah pernah diimpor' : error_code || status,
+  };
+  if (text !== undefined) detail.barisTeks = `${lines.length} (${dated.length} bertanggal)`;
+  if (parsed && !result.duplicate) {
+    detail.terbaca = parsed.rows.length;
+    detail.duplikat = duplicate_count;
+    detail.dipilah = db.prepare('SELECT status,COUNT(*) n FROM statement_items WHERE import_id=? GROUP BY status').all(id)
+      .map((r) => `${r.status} ${r.n}`).join(', ');
+  }
+  if (fault) {
+    detail.tahap = text === undefined ? 'membaca berkas' : 'memahami isi';
+    detail.sebab = scrub(`${fault.name}: ${fault.message}`);
+    detail.lokasi = frames(fault.stack);
+  }
+  // Show the layout when the parser failed or read fewer rows than the text seems to hold.
+  if (text !== undefined && fault) detail.bentuk = shapes(lines, 40);
+  else if (parsed && dated.length > parsed.rows.length) detail.bentuk = shapes(dated, 20);
+  return detail;
+}
+
+async function ingest(db, bytes, origin, options = {}, previous, log = () => {}) {
   check(bytes?.length && bytes.length <= MAX_STATEMENT_BYTES, 'invalid_size');
   const { password, period, sourceType } = options;
   check(password === undefined || validatePassword(password), 'invalid_password');
@@ -62,15 +92,17 @@ async function ingest(db, bytes, origin, options = {}, previous) {
   if (existing && ((!previous && (origin === 'inbox' || existing.status !== 'failed')) || existing.status === 'staged')) return duplicate(existing);
 
   // Extraction may await a child process. Recheck the hash under the writer lock.
-  let parsed, error = null;
+  const started = performance.now();
+  let parsed, text, fault, error = null;
   try {
-    const text = await extractStatement(bytes, password);
+    text = await extractStatement(bytes, password);
     parsed = parseStatement(text, { period, sourceType: sourceType ?? previous?.source_type ?? undefined });
   } catch (err) {
+    fault = err;
     error = ['needs_password', 'needs_period', 'unsupported_pdf', 'invalid_period'].includes(err.message)
       ? err.message : 'invalid_statement';
   }
-  return atomic(db, () => {
+  const result = atomic(db, () => {
     const current = byHash(db, hash);
     if (current && ((!previous && current.status !== 'failed') || current.status === 'staged')) return duplicate(current);
     const status = parsed ? 'staged' : error.startsWith('needs_') ? error : 'failed';
@@ -91,6 +123,11 @@ async function ingest(db, bytes, origin, options = {}, previous) {
     }
     return { import: publicImport(byHash(db, hash)), duplicate: false };
   });
+  try {
+    log('statement', 'impor', describeIngest(db, { bytes, origin, text, parsed, fault, result }),
+      { level: result.import.status === 'failed' ? 'error' : fault ? 'gagal' : 'info', ms: Math.round(performance.now() - started) });
+  } catch { /* A failed description must not fail the import. */ }
+  return result;
 }
 
 function uploadBytes(body) {
@@ -103,7 +140,7 @@ const itemQuery = `SELECT s.*, i.source_type FROM statement_items s
   JOIN statement_imports i ON i.id=s.import_id`;
 function view({ normalized_desc, fingerprint, raw_desc, ...item }, detail = false) {
   return {
-    ...item, reasons: JSON.parse(item.reasons),
+    ...item, merchant_key: tidyMerchant(item.merchant_key), reasons: JSON.parse(item.reasons),
     account: item.source_type === 'bca_cc' ? 'Kartu Kredit' : 'BCA',
     ...(detail ? { raw_desc } : {}),
   };
@@ -244,7 +281,7 @@ function list(db, status) {
 
 // Rows that need individual judgement never join a batch: unknown merchants,
 // person transfers, possible duplicates, unusual amounts and restored exclusions.
-const BATCHABLE = new Set(['unknown_merchant', 'low_confidence', 'inactive_category', 'installment', 'ewallet_topup']);
+const BATCHABLE = new Set(['unknown_merchant', 'low_confidence', 'inactive_category', 'installment', 'ewallet_topup', 'cc_payment']);
 const batchable = item => item.merchant_key !== '' && item.direction === 'DB' &&
   item.reasons.every(reason => BATCHABLE.has(reason));
 
@@ -268,7 +305,7 @@ function categoryRanking(db) {
   };
 }
 
-function reviewGroups(db) {
+export function reviewGroups(db) {
   const { counts, items } = list(db, 'needs_review');
   const rank = categoryRanking(db);
   const groups = new Map();
@@ -295,8 +332,8 @@ function validateFilter(words) {
   return words.map(word => word.trim());
 }
 
-export function mountStatements(app, db, dir) {
-  const inbox = startInbox({ dir, ingest: bytes => ingest(db, bytes, 'inbox') });
+export function mountStatements(app, db, dir, log) {
+  const inbox = startInbox({ dir, ingest: bytes => ingest(db, bytes, 'inbox', {}, undefined, log) });
   const router = express.Router();
   app.use('/api/statements', router);
   router.use((_req, res, next) => {
@@ -305,7 +342,7 @@ export function mountStatements(app, db, dir) {
   });
   router.use(express.json({ limit: '12mb', inflate: false }));
   router.post('/import', express.raw({ limit: MAX_STATEMENT_BYTES, inflate: false }), async (req, res) => {
-    res.json(await ingest(db, uploadBytes(req.body), 'upload', req.body));
+    res.json(await ingest(db, uploadBytes(req.body), 'upload', req.body, undefined, log));
   });
   router.get('/imports', (_req, res) => {
     const imports = db.prepare('SELECT * FROM statement_imports ORDER BY id DESC').all();
@@ -316,7 +353,7 @@ export function mountStatements(app, db, dir) {
     check(record, 'import_not_found', 404);
     if (req.path.endsWith('/unlock')) check(validatePassword(req.body?.password), 'invalid_password');
     const bytes = record.origin === 'inbox' ? await inbox.read(record.file_sha256) : uploadBytes(req.body);
-    res.json(await ingest(db, bytes, record.origin, req.body, record));
+    res.json(await ingest(db, bytes, record.origin, req.body, record, log));
   });
   router.get('/items', (req, res) => res.json(list(db, req.query.status)));
   router.get('/groups', (_req, res) => res.json(reviewGroups(db)));
@@ -372,6 +409,7 @@ export function mountStatements(app, db, dir) {
   router.get('/inbox', (_req, res) => res.json(inbox.status()));
   // Never forward body-parser snippets, SQL errors or subprocess diagnostics to Express logs.
   router.use((err, _req, res, _next) => {
+    res.locals.fault = err;
     const known = err instanceof RequestError;
     const status = known ? err.status : err.status === 413 ? 413 : err.status === 400 ? 400 : 422;
     const error = known ? err.message : err.message === 'inbox_unavailable' ? 'inbox_unavailable' : 'statement_error';

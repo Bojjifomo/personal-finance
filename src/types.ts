@@ -313,6 +313,15 @@ export interface CashflowLabData {
   };
 }
 
+export interface Backlog {
+  day: string;
+  total: number;
+  errors: number;
+  failed: number;
+  notes: number;
+  report: string;
+}
+
 export interface BudgetChange {
   categoryId: number;
   allocated: number | null;

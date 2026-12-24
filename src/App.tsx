@@ -5,7 +5,10 @@ import type { AppSettings, CashflowLabData, MonthlyReport, StatementCounts, Tran
 import { getCurrentMonthKey, shiftMonthKey } from './utils/format';
 import { OverviewView } from './components/OverviewView';
 import { LedgerView } from './components/LedgerView';
+import { trackScreen, watchProblems } from './activity';
 import { AnalyticsView } from './components/AnalyticsView';
+import { BacklogCard } from './components/BacklogCard';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { AiCoachView } from './components/AiCoachView';
 import { SettingsView } from './components/SettingsView';
 import { QuickAddSheet } from './components/QuickAddSheet';
@@ -125,6 +128,15 @@ export function App() {
   }, [unlocked, refreshSignal]);
 
   useEffect(() => { window.scrollTo(0, 0); }, [tab]);
+
+  // Every screen change is logged, so the backlog shows what led to an error.
+  const [problem, setProblem] = useState(false);
+  const [lastTab, setLastTab] = useState<TabKey>('overview');
+  useEffect(() => watchProblems(() => setProblem(true)), []);
+  useEffect(() => {
+    trackScreen(!unlocked ? 'kunci' : sheetOpen ? `${tab}+catat` : tab);
+    if (tab !== 'settings') setLastTab(tab);
+  }, [tab, sheetOpen, unlocked]);
 
   const lock = useCallback(() => setUnlocked(false), []);
 
@@ -334,13 +346,22 @@ export function App() {
         </header>
 
         {offlineMsg && <div className="offline-banner">{offlineMsg}</div>}
+        {problem && tab !== 'settings' && (
+          <div className="problem-banner" role="alert">
+            <span>Ada error. Penyebabnya sudah tercatat.</span>
+            <button type="button" className="btn btn-danger" onClick={() => { setProblem(false); setTab('settings'); }}>Lapor</button>
+            <button type="button" className="btn btn-soft" onClick={() => setProblem(false)}>Tutup</button>
+          </div>
+        )}
+        {/* Kept outside the data check, so a report can be sent even when loading fails. */}
+        {tab === 'settings' && <div className="backlog-slot"><BacklogCard from={lastTab} /></div>}
 
         {!report || !settings ? (
           <div className="card empty-card" style={{ color: 'var(--ink-3)' }}>
             Menyiapkan data spending...
           </div>
         ) : (
-          <>
+          <ErrorBoundary key={tab}>
             {tab === 'statements' && (
               <StatementsView
                 categories={report.categories}
@@ -417,7 +438,7 @@ export function App() {
                 }}
               />
             )}
-          </>
+          </ErrorBoundary>
         )}
       </main>
 

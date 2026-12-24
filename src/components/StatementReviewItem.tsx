@@ -14,6 +14,7 @@ export const reasonLabels: Record<string, string> = {
   bank_interest: 'Bunga atau pajak bank', user_ignored: 'Diabaikan sendiri',
   totals_mismatch: 'Total mutasi berbeda dari laporan bank',
   ewallet_topup: 'Isi saldo: bisa tercatat dua kali',
+  cc_payment: 'Bayar kartu kredit: bisa tercatat dua kali',
 };
 
 interface Props {

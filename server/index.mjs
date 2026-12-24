@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import express from 'express';
-import { mountStatements } from './statements.mjs';
+import { createActivity, frames, scrub } from './activity.mjs';
+import { mountStatements, reviewGroups } from './statements.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   IMPULSE_TRIGGERS,
@@ -86,6 +87,15 @@ export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
   loadDotEnv();
   const { db } = initDatabase(dbPath);
   const app = express();
+  const activity = createActivity(db, {
+    clock,
+    probes: {
+      laporan: () => getMonthlyReport(db, getMonthKey()),
+      'arus kas': () => buildCashflowLab(db, getMonthKey()),
+      antrean: () => reviewGroups(db),
+    },
+  });
+  app.use(activity.middleware);
 
   app.use('/api', (req, res, next) => {
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || isTrustedWrite(req)) return next();
@@ -254,7 +264,12 @@ export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
     return res.status(401).json({ error: 'locked', message: 'Masukkan PIN untuk membuka Saku.' });
   });
 
-  const stop = mountStatements(app, db, inboxDir);
+  activity.mount(app);
+  const stopInbox = mountStatements(app, db, inboxDir, activity.record);
+  const stop = () => {
+    activity.close();
+    return stopInbox();
+  };
 
   // --- Monthly Report & Analytics ---
   app.get('/api/report', (req, res) => {
@@ -648,6 +663,7 @@ export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
       const result = await scanReceipt(db, { imageBase64, mimeType, rawText });
       res.json(result);
     } catch (err) {
+      res.locals.fault = err;
       res.status(422).json({ error: err.message || 'Gagal membaca struk.' });
     }
   });
@@ -679,6 +695,7 @@ export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
       const review = await generateAiReview(db, mk, provider);
       res.json({ review });
     } catch (err) {
+      res.locals.fault = err;
       res.status(500).json({ error: err.message });
     }
   });
@@ -688,6 +705,7 @@ export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
       const result = simulatePurchase(db, req.body || {});
       res.json(result);
     } catch (err) {
+      res.locals.fault = err;
       res.status(400).json({ error: err.message });
     }
   });
@@ -929,6 +947,7 @@ export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
   app.use('/api', (err, _req, res, next) => {
     if (res.headersSent) return next(err);
     const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+    res.locals.fault = err;
     if (status === 500) console.error('Saku API error:', err.code || err.name);
     return res.status(status).json({ error: status === 500 ? 'Terjadi kesalahan di server Saku.' : 'Permintaan tidak valid.' });
   });
@@ -946,7 +965,7 @@ export function createApp({ dbPath, inboxDir, clock = Date.now } = {}) {
     });
   }
 
-  return { app, db, stop };
+  return { app, db, stop, activity };
 }
 
 // Direct server start when executed as main entry
@@ -955,14 +974,20 @@ if (isMain) {
   loadDotEnv();
   const PORT = Number(process.env.PORT || 3456);
   const HOST = process.env.HOST || '127.0.0.1';
-  const { app, db, stop } = createApp({ inboxDir: process.env.SAKU_INBOX_DIR });
+  const { app, db, stop, activity } = createApp({ inboxDir: process.env.SAKU_INBOX_DIR });
   const server = app.listen(PORT, HOST, () => {
     console.log(`Saku Spending Tracker running at http://${HOST}:${PORT}`);
+    activity.record('server', 'mulai');
+  });
+  // Observes only: the process still exits and LaunchAgent restarts it.
+  process.on('uncaughtExceptionMonitor', (err) => {
+    activity.record('server', 'mati mendadak', { sebab: scrub(`${err?.name}: ${err?.message}`), lokasi: frames(err?.stack) }, { level: 'error' });
   });
   let closing = false;
   async function shutdown() {
     if (closing) return;
     closing = true;
+    activity.record('server', 'berhenti normal');
     await Promise.all([stop(), new Promise(resolve => server.close(resolve))]);
     db.close();
   }

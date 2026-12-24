@@ -6,6 +6,7 @@ import { buildLocalCoachSummary } from '../server/ai-coach.mjs';
 import { analyzeDescription } from '../server/categorizer.mjs';
 import { scanReceipt } from '../server/scanner.mjs';
 import { extractStatement } from '../server/statement-extractor.mjs';
+import { createActivity } from '../server/activity.mjs';
 import { parseStatement } from '../server/bca-parser.mjs';
 
 const [, , cmd, ...args] = process.argv;
@@ -21,6 +22,7 @@ function usage() {
 Commands:
   npm run saku -- summary [YYYY-MM]
   npm run saku -- audit [YYYY-MM] [--markdown]
+  npm run saku -- backlog                 Laporan error & kegiatan hari ini
   npm run saku -- categories
   npm run saku -- categorize "<description>" [--amount=50000] [--time=22:30]
   npm run saku -- scan <path/to/receipt.jpg>
@@ -81,6 +83,11 @@ if (cmd === 'test-statement') {
     console.error(`❌ Gagal ekstrak berkas: ${err.message}`);
     process.exit(1);
   }
+  process.exit(0);
+}
+
+if (cmd === 'backlog') {
+  console.log(createActivity(db).report({ live: false }));
   process.exit(0);
 }
 

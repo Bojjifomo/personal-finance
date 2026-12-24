@@ -1,7 +1,9 @@
+import { reportProblem, track } from './activity';
 import type {
   BankImport, Decision, Exclusions, MerchantRule, StatementCounts, StatementDetail, StatementItem, StatementLane,
   AiCoachReview,
   AppSettings,
+  Backlog,
   BudgetChange,
   CashflowLabData,
   CategorizeResult,
@@ -39,9 +41,21 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const token = getStoredSession();
   if (token) headers['x-saku-session'] = token;
 
-  const res = await fetch(url, { ...options, headers });
+  const started = performance.now();
+  const path = `${options.method ?? 'GET'} ${url.split('?')[0]}`;
+  let res: Response;
+  try {
+    res = await fetch(url, { ...options, headers });
+  } catch (err) {
+    track('offline', { path, ms: performance.now() - started });
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
+  // The server cannot see these two: a request that never arrived, or a slow connection.
+  if (data?.error === 'offline') track('offline', { path, ms: performance.now() - started });
+  else if (performance.now() - started > 4000) track('lambat', { path, ms: performance.now() - started });
   if (!res.ok) {
+    if (res.status >= 500 && data?.error !== 'offline') reportProblem();
     const err = new Error(data.message || data.error || `HTTP ${res.status}`) as Error & { status?: number; code?: string };
     err.status = res.status;
     err.code = data.error;
@@ -59,6 +73,10 @@ export const api = {
     }),
 
   getReport: (monthKey: string) => request<MonthlyReport>(`/api/report?month=${encodeURIComponent(monthKey)}`),
+
+  getBacklog: () => request<Backlog>('/api/activity'),
+  addBacklogNote: (text: string, screen: string) =>
+    request<unknown>('/api/activity/note', { method: 'POST', body: JSON.stringify({ text, screen }) }),
 
   getCashflowLab: (monthKey: string) =>
     request<CashflowLabData>(`/api/cashflow-lab?month=${encodeURIComponent(monthKey)}`),

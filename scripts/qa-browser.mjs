@@ -89,7 +89,7 @@ async function scenario(browser, width, height) {
   const mobile = width === 390;
   const context = await browser.newContext({
     viewport: { width, height }, isMobile: mobile, hasTouch: mobile,
-    locale: 'id-ID', reducedMotion: 'reduce',
+    locale: 'id-ID', reducedMotion: 'reduce', permissions: ['clipboard-read', 'clipboard-write'],
   });
   const { app, db, stop } = createApp({ dbPath: ':memory:', inboxDir: '' });
   const server = app.listen(0, '127.0.0.1');
@@ -114,7 +114,9 @@ async function scenario(browser, width, height) {
       if (conflictExpected && /status of 409/.test(message.text())) conflictExpected = false;
       else errors++;
     });
-    context.on('weberror', () => errors++);
+    // One deliberate page error proves that the backlog catches it.
+    let faultExpected = false;
+    context.on('weberror', () => { if (faultExpected) faultExpected = false; else errors++; });
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
     const inspect = async name => {
@@ -345,6 +347,32 @@ async function scenario(browser, width, height) {
     await button(page, 'Atur Pos dan Pengaturan').click();
     await page.getByLabel('Tgl Gajian').waitFor();
     await inspect('Settings');
+
+    // Quick Add, the most used sheet on iPhone.
+    await button(nav, 'Ringkasan').click();
+    await page.locator(mobile ? '.tab-fab' : '.desktop-rail .btn-primary').click();
+    await page.locator('.sheet-panel').waitFor();
+    await inspect('Quick add');
+    await button(page.locator('.sheet-panel'), 'Tutup').click();
+
+    // An error in real use: banner, note, then a report ready to paste.
+    faultExpected = true;
+    await page.evaluate(() => { setTimeout(() => { throw new TypeError("Cannot read properties of undefined (reading 'contoh')"); }); });
+    await button(page.locator('.problem-banner'), 'Lapor').waitFor();
+    await inspect('Problem banner');
+    await button(page.locator('.problem-banner'), 'Lapor').click();
+    const backlog = page.locator('.backlog');
+    await backlog.getByText('1 error').waitFor();
+    await backlog.getByLabel('Catatan masalah').fill('Layar ringkasan berhenti');
+    await button(backlog, 'Salin laporan').click();
+    await backlog.getByText('Laporan disalin.').waitFor();
+    await backlog.locator('summary').click();
+    await inspect('Backlog');
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    assert.match(copied, /\(overview\) Layar ringkasan berhenti/);
+    assert.match(copied, /reading 'contoh'/);
+    assert.match(copied, /POST \/api\/statements\/commit .*status=409/);
+    assert.doesNotMatch(copied, /lumina|lembayung|rimba|185[.]?000|1749|1234567890/i);
     assert.deepEqual([...issues], []);
     assert.equal(external, 0, 'External browser requests');
     assert.equal(errors, 0, 'Console or page errors');
