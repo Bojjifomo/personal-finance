@@ -1,6 +1,6 @@
 import express from 'express';
 import { IMPULSE_TRIGGERS, atomic, setSetting } from './db.mjs';
-import { parseStatement } from './bca-parser.mjs';
+import { parseWithPeriod } from './statement-period.mjs';
 import { extractStatement, MAX_STATEMENT_BYTES, validatePassword } from './statement-extractor.mjs';
 import { candidates, classify, exclusions, identify, sha256, tidyMerchant } from './statement-rules.mjs';
 import { frames, scrub, shapes } from './activity.mjs';
@@ -63,6 +63,7 @@ function describeIngest(db, { bytes, origin, text, parsed, fault, result }) {
   };
   if (text !== undefined) detail.barisTeks = `${lines.length} (${dated.length} bertanggal)`;
   if (parsed && !result.duplicate) {
+    detail.periode = parsed.periodFrom;
     detail.terbaca = parsed.rows.length;
     detail.duplikat = duplicate_count;
     detail.dipilah = db.prepare('SELECT status,COUNT(*) n FROM statement_items WHERE import_id=? GROUP BY status').all(id)
@@ -89,14 +90,21 @@ async function ingest(db, bytes, origin, options = {}, previous, log = () => {})
   check(!previous || hash === previous.file_sha256, 'file_mismatch', 409);
   const duplicate = record => ({ import: publicImport(record), duplicate: true });
   const existing = byHash(db, hash);
-  if (existing && ((!previous && (origin === 'inbox' || existing.status !== 'failed')) || existing.status === 'staged')) return duplicate(existing);
+  // Sending an unfinished file again means "try again", often with a password this time.
+  // The inbox repeats files by itself, so there only an unclear period is worth another try.
+  const settled = (record) => record.status === 'staged' ||
+    !previous && origin === 'inbox' && record.status !== 'needs_period';
+  if (existing && settled(existing)) return duplicate(existing);
 
   // Extraction may await a child process. Recheck the hash under the writer lock.
   const started = performance.now();
   let parsed, text, fault, error = null;
   try {
     text = await extractStatement(bytes, password);
-    parsed = parseStatement(text, { period, sourceType: sourceType ?? previous?.source_type ?? undefined });
+    parsed = parseWithPeriod(text, {
+      period, sourceType: sourceType ?? previous?.source_type ?? undefined,
+      assumeRecent: bytes.subarray(0, 5).toString('latin1') === '%PDF-',
+    });
   } catch (err) {
     fault = err;
     error = ['needs_password', 'needs_period', 'unsupported_pdf', 'invalid_period'].includes(err.message)
@@ -104,7 +112,7 @@ async function ingest(db, bytes, origin, options = {}, previous, log = () => {})
   }
   const result = atomic(db, () => {
     const current = byHash(db, hash);
-    if (current && ((!previous && current.status !== 'failed') || current.status === 'staged')) return duplicate(current);
+    if (current && settled(current)) return duplicate(current);
     const status = parsed ? 'staged' : error.startsWith('needs_') ? error : 'failed';
     const metadata = [parsed?.sourceType ?? sourceType ?? previous?.source_type ?? null,
       parsed?.periodStart ?? null, parsed?.periodEnd ?? null, status, error];
@@ -281,7 +289,7 @@ function list(db, status) {
 
 // Rows that need individual judgement never join a batch: unknown merchants,
 // person transfers, possible duplicates, unusual amounts and restored exclusions.
-const BATCHABLE = new Set(['unknown_merchant', 'low_confidence', 'inactive_category', 'installment', 'ewallet_topup', 'cc_payment']);
+const BATCHABLE = new Set(['unknown_merchant', 'low_confidence', 'inactive_category', 'installment', 'ewallet_topup', 'cc_payment', 'period_guessed']);
 const batchable = item => item.merchant_key !== '' && item.direction === 'DB' &&
   item.reasons.every(reason => BATCHABLE.has(reason));
 
