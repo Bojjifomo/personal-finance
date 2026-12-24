@@ -174,6 +174,17 @@ async function scenario(browser, width, height) {
     await openStatements();
     await page.locator('input[type=file]').waitFor({ state: 'attached' });
     await inspect('Upload');
+    // A file without any year is the only case that still asks for the month.
+    const unclear = page.waitForEvent('filechooser');
+    await button(page, 'Pilih berkas').click();
+    await (await unclear).setFiles({ name: 'unclear.csv', mimeType: 'text/csv',
+      buffer: Buffer.from('Tanggal,Keterangan,Jumlah,DB/CR,Saldo\n02/11,QRIS ANGKASA,5000,DB,0') });
+    const month = page.getByLabel('Bulan statement');
+    await month.waitFor();
+    const spill = await month.evaluate((el) => el.getBoundingClientRect().right - el.closest('.dual-split-box').getBoundingClientRect().right);
+    assert.ok(spill <= 0, 'The month field must stay inside its card');
+    await inspect('Unclear period');
+    db.exec('DELETE FROM statement_imports');
     await upload('02', 185000);
     await merchant.waitFor();
     await count(1);

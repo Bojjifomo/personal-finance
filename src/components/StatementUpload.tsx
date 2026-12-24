@@ -24,7 +24,7 @@ function formatImportError(code?: string | null) {
     case 'needs_password':
       return 'PDF terkunci — masukkan password (format DDMMYYYY untuk e-Statement CC BCA).';
     case 'needs_period':
-      return 'Periode bulan belum terbaca — pilih bulan statement di bawah.';
+      return 'Tidak ada tahun yang tertulis di berkas ini. Pilih bulan statement di bawah.';
     case 'unsupported_pdf':
       return 'PDF tidak memiliki teks terbaca (kemungkinan hasil scan gambar). Gunakan PDF e-Statement asli dari myBCA/email BCA, atau fitur Scan Struk (+).';
     case 'file_too_large':
@@ -45,7 +45,6 @@ function RetryCard({ entry, file, busy, onRetry }: {
   const password = useRef<HTMLInputElement>(null);
   const needsPassword = entry.status === 'needs_password';
   const [period, setPeriod] = useState('');
-  const [start, setStart] = useState('');
   const [selected, setSelected] = useState<File>();
   const [error, setError] = useState('');
   return (
@@ -56,12 +55,9 @@ function RetryCard({ entry, file, busy, onRetry }: {
           <input type="file" className="input" accept=".pdf,.csv" onChange={(e) => setSelected(e.target.files?.[0])} />
         </label>
       )}
-      <label className="field">Bulan akhir statement {needsPassword && '(opsional)'}
-        <input className="input" type="month" value={period} onChange={(e) => setPeriod(e.target.value)} />
-      </label>
-      {!needsPassword && period && (
-        <label className="field">Bulan awal jika periode lintas bulan
-          <input className="input" type="month" max={period} value={start} onChange={(e) => setStart(e.target.value)} />
+      {!needsPassword && (
+        <label className="field">Bulan statement
+          <input className="input" type="month" value={period} onChange={(e) => setPeriod(e.target.value)} />
         </label>
       )}
       <label className="field">Password PDF {!needsPassword && '(jika terkunci)'}
@@ -78,16 +74,7 @@ function RetryCard({ entry, file, busy, onRetry }: {
             return;
           }
           setError('');
-          let range = period;
-          if (!needsPassword && start && period) {
-            if (start > period) {
-              setError('Bulan awal harus sebelum bulan akhir.');
-              return;
-            }
-            const [year, month] = period.split('-').map(Number);
-            range = start + '-01/' + period + '-' + new Date(year, month, 0).getDate();
-          }
-          onRetry(entry, value, range, file || selected);
+          onRetry(entry, value, period, file || selected);
         }}>Buka & proses</button>
     </div>
   );
@@ -172,7 +159,8 @@ export function StatementUpload({ imports, onImported, onError }: UploadProps) {
       </label>
 
       <div className="statement-line section-meta">
-        <IconLock size={16} />Diproses lokal di Mac mini (password tidak disimpan di database). Untuk 1 transaksi dari screenshot QRIS/struk, pakai tombol <strong>+</strong>.
+        <IconLock size={16} />
+        <span style={{ flex: 1 }}>Bulan statement dibaca otomatis. Semua diproses di Mac mini dan password tidak disimpan. Untuk 1 transaksi dari screenshot QRIS/struk, pakai tombol <strong>+</strong>.</span>
       </div>
       {message && <strong role="status">{message}</strong>}
       {pending.map((entry) => (
