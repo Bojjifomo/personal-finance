@@ -42,6 +42,28 @@ export function getMonthKey(date = new Date()) {
   return `${y}-${m}`;
 }
 
+export function isMonthKey(value) {
+  return typeof value === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(value);
+}
+
+export function nextMonthKey(monthKey) {
+  const [y, m] = monthKey.split('-').map(Number);
+  return getMonthKey(new Date(y, m, 1));
+}
+
+// Only synchronous work is permitted between BEGIN and COMMIT.
+export function atomic(db, work) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const value = work();
+    db.exec('COMMIT');
+    return value;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
 export function prevMonthKey(monthKey) {
   const [y, m] = monthKey.split('-').map(Number);
   const d = new Date(y, m - 2, 1);
@@ -57,6 +79,8 @@ export function initDatabase(dbPath) {
 
   const db = new DatabaseSync(resolved);
 
+  // Wait for a concurrent CLI write or backup instead of failing immediately.
+  db.exec('PRAGMA busy_timeout = 5000');
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -265,6 +289,7 @@ export function getSettings(db) {
     cooling_off_threshold: Number(map.cooling_off_threshold) || 150000,
     wants_cap_percent: Number(map.wants_cap_percent) || 30,
     monthly_spending_cap: Number(map.monthly_spending_cap) || 0,
+    micro_leak_threshold: Number(map.micro_leak_threshold) || 75000,
     has_pin: Boolean(map.app_pin_hash && map.app_pin_hash.length > 0),
     app_pin_hash: map.app_pin_hash || '',
     quick_add_token: map.quick_add_token || '',
@@ -299,6 +324,25 @@ export function ensureMonthBudgets(db, monthKey) {
       insert.run(monthKey, c.id, amount);
     }
   }
+}
+
+/**
+ * Budgets for a month, without freezing a month that has not started.
+ * Future months inherit the latest allocation until they begin, so changes made
+ * this month still carry over. Returns Map<categoryId, amount> for active categories.
+ */
+export function resolveMonthBudgets(db, monthKey, now = new Date()) {
+  const current = getMonthKey(now);
+  ensureMonthBudgets(db, monthKey > current ? current : monthKey);
+  const rows = db.prepare(`
+    SELECT c.id, COALESCE((
+      SELECT mb.allocated_amount FROM monthly_budgets mb
+      WHERE mb.category_id = c.id AND mb.month_key <= ? AND mb.month_key >= ?
+      ORDER BY mb.month_key DESC LIMIT 1
+    ), c.default_budget) AS allocated
+    FROM categories c WHERE c.is_archived = 0
+  `).all(monthKey, monthKey > current ? current : monthKey);
+  return new Map(rows.map((r) => [r.id, r.allocated]));
 }
 
 export function seedDemoData(db, targetMonthKey) {

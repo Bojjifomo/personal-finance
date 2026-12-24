@@ -17,6 +17,22 @@ export function canonical(value) {
   return value.normalize('NFKC').toUpperCase().replace(/\s+/gu, ' ').trim();
 }
 
+/**
+ * Drop the bank's own wording around the merchant. Dates and terminal codes inside
+ * the name would split one shop per day and stop a remembered rule from matching.
+ */
+export function tidyMerchant(key) {
+  const name = key
+    .replace(/^(?:TRANSAKSI DEBIT|KARTU DEBIT|DB OTOMATIS|BYR VIA E-BANKING)\b\s*/, '')
+    .replace(/^(?:TGL\.?\s*:?\s*)?\d{2}\/\d{2}\b\s*/, '')
+    .replace(/^(?:QR\s*\d{3}|WSID\s*:?\s*\w+)\b\s*/, '')
+    .replace(/^\d*\.00\s*/, '')
+    .replace(/^\d{3,5}\/\s*(?=\p{L})/u, '')
+    .replace(/^(TARIKAN ATM|SETORAN TUNAI)\s+\d{2}\/\d{2}\b/, '$1')
+    .replace(/[\s-]+$/, '').trim();
+  return /\p{L}/u.test(name) ? name : '';
+}
+
 // Keep reference numbers in the fingerprint. Strip them only for merchant matching.
 export function identify(source, row, occurrences) {
   const raw = canonical(row.rawDescription);
@@ -32,8 +48,8 @@ export function identify(source, row, occurrences) {
     .replace(/\b(?:REF|MID|TID|NO KARTU)?[:# -]*\d{6,}\b/g, ' ')
     .replace(/\s+(?:JAKARTA(?: SELATAN| BARAT| TIMUR| UTARA| PUSAT)?|BANDUNG|BEKASI|TANGERANG|SURABAYA|DENPASAR|BALI|SINGAPORE)(?: ID| SG| IDN| INDONESIA)?$/, '')
     .replace(/\s+/g, ' ').trim();
-  const merchant = /[A-Z\p{L}]/u.test(key) && !/^(?:QRIS|DEBIT|EDC|TRSF|E-BANKING|TRANSFER|DB|CR)$/.test(key) ? key : '';
-  return { raw, normalized, merchant, transfer, index, fingerprint: sha256(base + '|' + index) };
+  const legacy = /[A-Z\p{L}]/u.test(key) && !/^(?:QRIS|DEBIT|EDC|TRSF|E-BANKING|TRANSFER|DB|CR)$/.test(key) ? key : '';
+  return { raw, normalized, merchant: tidyMerchant(legacy), legacy, transfer, index, fingerprint: sha256(base + '|' + index) };
 }
 
 export function candidates(db, date, amount) {
@@ -64,6 +80,11 @@ function exclusion(source, row, identity, config) {
   return null;
 }
 
+// Loading an e-wallet is not spending by itself. If purchases made with the wallet
+// are also logged by hand, approving the top-up would count the money twice.
+const TOPUP = /\b(?:TOP[ -]?UP?|ISI SALDO|FTFVA)\b/;
+const WALLET = /\b(?:GO-?PAY|OVO|DANA|SHOPEE ?PAY|LINK ?AJA|FLAZZ|E-?MONEY|BRIZZI|TAP ?CASH)\b/;
+
 function anomaly(db, merchant, amount, config) {
   const amounts = db.prepare("SELECT t.amount FROM transactions t JOIN statement_items s ON s.transaction_id=t.id " +
     "WHERE s.merchant_key=? ORDER BY t.date DESC LIMIT 50").all(merchant)
@@ -75,15 +96,24 @@ function anomaly(db, merchant, amount, config) {
 }
 
 export function classify(db, source, row, identity, config) {
-  const { raw, merchant, transfer } = identity;
-  const rule = db.prepare('SELECT * FROM merchant_rules WHERE source_type=? AND merchant_key=?').get(source, merchant);
+  const { raw, merchant, legacy, transfer } = identity;
+  const findRule = db.prepare('SELECT * FROM merchant_rules WHERE source_type=? AND merchant_key=?');
+  // Rules saved before the names were tidied still apply.
+  const rule = findRule.get(source, merchant) ?? findRule.get(source, legacy);
   const skip = exclusion(source, row, identity, config) || (rule?.action === 'auto_ignore' && 'merchant_rule');
   if (skip) return { status: 'ignored', reasons: [skip], confidence: 1, category: null };
 
   const reasons = [...row.flags];
-  if (transfer) reasons.push('person_transfer');
+  const topup = source === 'bca_debit' && TOPUP.test(raw) && WALLET.test(raw);
+  // FTFVA is a virtual account: a shop or wallet is being paid, not a person.
+  if (transfer && !topup && !/\bFTFVA\b/.test(raw)) reasons.push('person_transfer');
   if (candidates(db, row.date, row.amount).length) reasons.push('possible_duplicate');
   if (anomaly(db, merchant, row.amount, config)) reasons.push('large_anomaly');
+
+  // An explicit category rule records that the user already made this decision.
+  if (topup && !rule) reasons.push('ewallet_topup');
+  // Paying the card bill repeats purchases that the card statement already lists.
+  if (source === 'bca_debit' && !rule && /\b(?:KARTU KREDIT|BCA CARD)\b/.test(raw)) reasons.push('cc_payment');
 
   let category = null;
   let confidence = 0;

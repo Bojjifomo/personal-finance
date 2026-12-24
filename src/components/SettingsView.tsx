@@ -190,7 +190,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
                   type="text"
                   inputMode="numeric"
                   className="input num"
-                  style={{ width: 126, minHeight: 36, padding: '6px 9px', textAlign: 'right', fontWeight: 700 }}
+                  style={{ width: 126, minHeight: 44, padding: '6px 9px', textAlign: 'right', fontWeight: 700 }}
                   value={allocMap[c.id] ?? ''}
                   onChange={(e) =>
                     setAllocMap((prev) => ({ ...prev, [c.id]: formatInputDots(e.target.value) }))
@@ -201,7 +201,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
               <button
                 type="button"
                 className="icon-btn"
-                style={{ width: 34, height: 34, boxShadow: 'none' }}
+                style={{ boxShadow: 'none' }}
                 onClick={() => handleArchiveCategory(c.id, c.name)}
                 title={`Arsipkan pos ${c.name}`}
               >
@@ -245,19 +245,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ report, settings, on
               value={newBudget}
               onChange={(e) => setNewBudget(formatInputDots(e.target.value))}
             />
-            <div style={{ display: 'flex', gap: 5 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap' }}>
               {COLOR_SWATCHES.map((hex) => (
                 <button
                   key={hex}
                   type="button"
                   onClick={() => setNewColor(hex)}
                   style={{
-                    width: 24,
-                    height: 24,
+                    width: 44,
+                    height: 44,
+                    padding: 10,
                     borderRadius: '50%',
-                    background: hex,
-                    outline: newColor === hex ? '2px solid var(--ink)' : 'none',
-                    outlineOffset: 2,
+                    background: `${hex} content-box`,
+                    border: newColor === hex ? '2px solid var(--ink)' : '2px solid transparent',
                   }}
                   aria-label={`Warna ${hex}`}
                 />

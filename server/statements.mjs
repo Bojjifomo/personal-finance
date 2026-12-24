@@ -1,8 +1,9 @@
 import express from 'express';
-import { IMPULSE_TRIGGERS, setSetting } from './db.mjs';
+import { IMPULSE_TRIGGERS, atomic, setSetting } from './db.mjs';
 import { parseStatement } from './bca-parser.mjs';
 import { extractStatement, MAX_STATEMENT_BYTES, validatePassword } from './statement-extractor.mjs';
-import { candidates, classify, exclusions, identify, sha256 } from './statement-rules.mjs';
+import { candidates, classify, exclusions, identify, sha256, tidyMerchant } from './statement-rules.mjs';
+import { frames, scrub, shapes } from './activity.mjs';
 import { startInbox } from './inbox.mjs';
 
 class RequestError extends Error {
@@ -14,19 +15,6 @@ class RequestError extends Error {
 
 function check(value, code = 'invalid_decision', status = 422) {
   if (!value) throw new RequestError(code, status);
-}
-
-// Only synchronous ledger operations are permitted between BEGIN and COMMIT.
-function atomic(db, work) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const value = work();
-    db.exec('COMMIT');
-    return value;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
 }
 
 const publicImport = ({ file_sha256, ...metadata }) => metadata;
@@ -62,7 +50,36 @@ function stage(db, importId, { sourceType, rows }) {
   return duplicates;
 }
 
-async function ingest(db, bytes, origin, options = {}, previous) {
+const DATED = /^\s*['"]?\d{1,2}[/-](?:\d{1,2}|[A-Z]{3})\b/i;
+
+/** What happened to one file, described without any of its contents. */
+function describeIngest(db, { bytes, origin, text, parsed, fault, result }) {
+  const { id, status, error_code, duplicate_count, source_type } = result.import;
+  const lines = (text ?? '').split(/[\r\n\f]+/).filter((line) => line.trim());
+  const dated = lines.filter((line) => DATED.test(line));
+  const detail = {
+    asal: origin, jenis: bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? 'pdf' : 'csv',
+    sumber: source_type, hasil: result.duplicate ? 'sudah pernah diimpor' : error_code || status,
+  };
+  if (text !== undefined) detail.barisTeks = `${lines.length} (${dated.length} bertanggal)`;
+  if (parsed && !result.duplicate) {
+    detail.terbaca = parsed.rows.length;
+    detail.duplikat = duplicate_count;
+    detail.dipilah = db.prepare('SELECT status,COUNT(*) n FROM statement_items WHERE import_id=? GROUP BY status').all(id)
+      .map((r) => `${r.status} ${r.n}`).join(', ');
+  }
+  if (fault) {
+    detail.tahap = text === undefined ? 'membaca berkas' : 'memahami isi';
+    detail.sebab = scrub(`${fault.name}: ${fault.message}`);
+    detail.lokasi = frames(fault.stack);
+  }
+  // Show the layout when the parser failed or read fewer rows than the text seems to hold.
+  if (text !== undefined && fault) detail.bentuk = shapes(lines, 40);
+  else if (parsed && dated.length > parsed.rows.length) detail.bentuk = shapes(dated, 20);
+  return detail;
+}
+
+async function ingest(db, bytes, origin, options = {}, previous, log = () => {}) {
   check(bytes?.length && bytes.length <= MAX_STATEMENT_BYTES, 'invalid_size');
   const { password, period, sourceType } = options;
   check(password === undefined || validatePassword(password), 'invalid_password');
@@ -75,15 +92,17 @@ async function ingest(db, bytes, origin, options = {}, previous) {
   if (existing && ((!previous && (origin === 'inbox' || existing.status !== 'failed')) || existing.status === 'staged')) return duplicate(existing);
 
   // Extraction may await a child process. Recheck the hash under the writer lock.
-  let parsed, error = null;
+  const started = performance.now();
+  let parsed, text, fault, error = null;
   try {
-    const text = await extractStatement(bytes, password);
+    text = await extractStatement(bytes, password);
     parsed = parseStatement(text, { period, sourceType: sourceType ?? previous?.source_type ?? undefined });
   } catch (err) {
+    fault = err;
     error = ['needs_password', 'needs_period', 'unsupported_pdf', 'invalid_period'].includes(err.message)
       ? err.message : 'invalid_statement';
   }
-  return atomic(db, () => {
+  const result = atomic(db, () => {
     const current = byHash(db, hash);
     if (current && ((!previous && current.status !== 'failed') || current.status === 'staged')) return duplicate(current);
     const status = parsed ? 'staged' : error.startsWith('needs_') ? error : 'failed';
@@ -104,6 +123,11 @@ async function ingest(db, bytes, origin, options = {}, previous) {
     }
     return { import: publicImport(byHash(db, hash)), duplicate: false };
   });
+  try {
+    log('statement', 'impor', describeIngest(db, { bytes, origin, text, parsed, fault, result }),
+      { level: result.import.status === 'failed' ? 'error' : fault ? 'gagal' : 'info', ms: Math.round(performance.now() - started) });
+  } catch { /* A failed description must not fail the import. */ }
+  return result;
 }
 
 function uploadBytes(body) {
@@ -116,7 +140,7 @@ const itemQuery = `SELECT s.*, i.source_type FROM statement_items s
   JOIN statement_imports i ON i.id=s.import_id`;
 function view({ normalized_desc, fingerprint, raw_desc, ...item }, detail = false) {
   return {
-    ...item, reasons: JSON.parse(item.reasons),
+    ...item, merchant_key: tidyMerchant(item.merchant_key), reasons: JSON.parse(item.reasons),
     account: item.source_type === 'bca_cc' ? 'Kartu Kredit' : 'BCA',
     ...(detail ? { raw_desc } : {}),
   };
@@ -161,8 +185,32 @@ function learn(db, item, category = null) {
 }
 
 const assignment = 'category_id=?,secondary_category_id=?,secondary_amount=?,is_impulsive=?,impulse_trigger=?,version=version+1';
+const MAX_DECISIONS = 1000;
+
+function ignore(db, item, remember) {
+  if (remember === true) learn(db, item);
+  db.prepare("UPDATE statement_items SET status='ignored',version=version+1,reasons=? WHERE id=?")
+    .run(JSON.stringify([...item.reasons, 'user_ignored']), item.id);
+}
+
+// Outgoing rows only. Restoring never records spending: the row returns to Revised.
+function restore(db, id, version) {
+  return atomic(db, () => {
+    const item = getItem(db, id);
+    check(item.status === 'ignored' && item.version === version, 'stale_item', 409);
+    check(item.direction === 'DB', 'not_restorable');
+    const reasons = item.reasons.filter(reason => reason !== 'user_ignored');
+    if (candidates(db, item.tx_date, item.amount).length && !reasons.includes('possible_duplicate')) {
+      reasons.push('possible_duplicate');
+    }
+    db.prepare("UPDATE statement_items SET status='needs_review',version=version+1,reasons=? WHERE id=?")
+      .run(JSON.stringify(reasons), item.id);
+    return getItem(db, item.id);
+  });
+}
+
 function approve(db, decisions, bulk) {
-  check(Array.isArray(decisions) && decisions.length > 0 &&
+  check(Array.isArray(decisions) && decisions.length > 0 && decisions.length <= MAX_DECISIONS &&
     new Set(decisions.map(d => d?.id)).size === decisions.length);
   const result = atomic(db, () => {
     // Manual entries can appear between import and approval. Persist the warning
@@ -172,8 +220,14 @@ function approve(db, decisions, bulk) {
     for (const decision of decisions) {
       check(Number.isSafeInteger(decision?.id));
       const item = getItem(db, decision.id);
-      if (item.status === 'committed') continue;
+      check(decision.action === undefined || !bulk && ['approve', 'ignore'].includes(decision.action));
+      const ignoring = decision.action === 'ignore';
+      if (item.status === (ignoring ? 'ignored' : 'committed')) continue;
       editable(item, decision);
+      if (ignoring) {
+        pending.push({ item, decision, ignoring });
+        continue;
+      }
       check(item.direction === 'DB');
       check(!bulk || item.status === 'auto_ready', 'not_auto_ready', 409);
       const matches = candidates(db, item.tx_date, item.amount);
@@ -189,7 +243,13 @@ function approve(db, decisions, bulk) {
     }
     if (conflict) return null;
     let committed = 0;
-    for (const { item, decision } of pending) {
+    let ignored = 0;
+    for (const { item, decision, ignoring } of pending) {
+      if (ignoring) {
+        ignore(db, item, decision.remember);
+        ignored++;
+        continue;
+      }
       const values = selection(db, item, bulk ? {} : decision);
       const tx = db.prepare(`INSERT INTO transactions
         (date,description,amount,account,category_id,secondary_category_id,secondary_amount,is_impulsive,impulse_trigger)
@@ -200,7 +260,7 @@ function approve(db, decisions, bulk) {
         .run(...values, tx.lastInsertRowid, item.id);
       committed++;
     }
-    return { committed };
+    return ignored ? { committed, ignored } : { committed };
   });
   check(result, 'possible_duplicate', 409);
   return result;
@@ -219,6 +279,52 @@ function list(db, status) {
   return { counts, items: rows.map(row => view(row)) };
 }
 
+// Rows that need individual judgement never join a batch: unknown merchants,
+// person transfers, possible duplicates, unusual amounts and restored exclusions.
+const BATCHABLE = new Set(['unknown_merchant', 'low_confidence', 'inactive_category', 'installment', 'ewallet_topup', 'cc_payment']);
+const batchable = item => item.merchant_key !== '' && item.direction === 'DB' &&
+  item.reasons.every(reason => BATCHABLE.has(reason));
+
+// Most-used categories first: this merchant's own history, then recent habits.
+// Suggest one only from that history or a shared categorizer result, never from habit alone.
+function categoryRanking(db) {
+  const active = db.prepare('SELECT id FROM categories WHERE is_archived=0 ORDER BY sort_order,id').all().map(r => r.id);
+  const recent = db.prepare(`SELECT category_id id,COUNT(*) n FROM transactions
+    WHERE date>=date((SELECT MAX(date) FROM transactions),'-90 day') GROUP BY category_id`).all();
+  const overall = new Map(recent.map(r => [r.id, r.n]));
+  const history = db.prepare(`SELECT t.category_id id,COUNT(*) n FROM transactions t
+    JOIN statement_items s ON s.transaction_id=t.id WHERE s.merchant_key=? GROUP BY t.category_id`);
+  return (merchant, items) => {
+    const own = new Map(merchant ? history.all(merchant).map(r => [r.id, r.n]) : []);
+    const score = (map, id) => map.get(id) ?? 0;
+    const ids = [...active].sort((a, b) => score(own, b) - score(own, a) || score(overall, b) - score(overall, a));
+    const shared = new Set(items.map(item => item.category_id));
+    const suggested = own.size ? ids[0] : shared.size === 1 ? items[0].category_id : null;
+    if (!active.includes(suggested) || own.size && !own.has(suggested)) return { suggested_category_id: null, category_ids: ids };
+    return { suggested_category_id: suggested, category_ids: [suggested, ...ids.filter(id => id !== suggested)] };
+  };
+}
+
+export function reviewGroups(db) {
+  const { counts, items } = list(db, 'needs_review');
+  const rank = categoryRanking(db);
+  const groups = new Map();
+  for (const item of items) {
+    const batch = batchable(item);
+    const key = batch ? item.source_type + '|' + item.merchant_key : 'item|' + item.id;
+    if (!groups.has(key)) {
+      groups.set(key, { key, merchant_key: item.merchant_key, source_type: item.source_type, account: item.account,
+        total: 0, items: [] });
+    }
+    const group = groups.get(key);
+    group.items.push(item);
+    group.total += item.amount;
+  }
+  // The largest decisions first: most rows settled per tap, then most money.
+  for (const group of groups.values()) Object.assign(group, rank(group.merchant_key, group.items));
+  return { counts, groups: [...groups.values()].sort((a, b) => b.items.length - a.items.length || b.total - a.total) };
+}
+
 function validateFilter(words) {
   check(Array.isArray(words) && words.length <= 100 &&
     words.every(word => typeof word === 'string' && word.trim().length >= 2 && word.length <= 100),
@@ -226,8 +332,8 @@ function validateFilter(words) {
   return words.map(word => word.trim());
 }
 
-export function mountStatements(app, db, dir) {
-  const inbox = startInbox({ dir, ingest: bytes => ingest(db, bytes, 'inbox') });
+export function mountStatements(app, db, dir, log) {
+  const inbox = startInbox({ dir, ingest: bytes => ingest(db, bytes, 'inbox', {}, undefined, log) });
   const router = express.Router();
   app.use('/api/statements', router);
   router.use((_req, res, next) => {
@@ -236,7 +342,7 @@ export function mountStatements(app, db, dir) {
   });
   router.use(express.json({ limit: '12mb', inflate: false }));
   router.post('/import', express.raw({ limit: MAX_STATEMENT_BYTES, inflate: false }), async (req, res) => {
-    res.json(await ingest(db, uploadBytes(req.body), 'upload', req.body));
+    res.json(await ingest(db, uploadBytes(req.body), 'upload', req.body, undefined, log));
   });
   router.get('/imports', (_req, res) => {
     const imports = db.prepare('SELECT * FROM statement_imports ORDER BY id DESC').all();
@@ -247,9 +353,10 @@ export function mountStatements(app, db, dir) {
     check(record, 'import_not_found', 404);
     if (req.path.endsWith('/unlock')) check(validatePassword(req.body?.password), 'invalid_password');
     const bytes = record.origin === 'inbox' ? await inbox.read(record.file_sha256) : uploadBytes(req.body);
-    res.json(await ingest(db, bytes, record.origin, req.body, record));
+    res.json(await ingest(db, bytes, record.origin, req.body, record, log));
   });
   router.get('/items', (req, res) => res.json(list(db, req.query.status)));
+  router.get('/groups', (_req, res) => res.json(reviewGroups(db)));
   router.get('/items/:id', (req, res) => {
     const item = getItem(db, req.params.id);
     res.json({ item, candidates: candidates(db, item.tx_date, item.amount) });
@@ -265,11 +372,12 @@ export function mountStatements(app, db, dir) {
     atomic(db, () => {
       const item = getItem(db, req.params.id);
       editable(item, req.body);
-      if (req.body.remember === true) learn(db, item);
-      db.prepare("UPDATE statement_items SET status='ignored',version=version+1,reasons=? WHERE id=?")
-        .run(JSON.stringify([...item.reasons, 'user_ignored']), item.id);
+      ignore(db, item, req.body.remember);
     });
     res.json({ ok: true });
+  });
+  router.post('/items/:id/restore', (req, res) => {
+    res.json({ item: restore(db, req.params.id, req.body?.version) });
   });
   router.post('/commit', (req, res) => res.json(approve(db, req.body?.items, false)));
   router.post('/approve-ready', (req, res) => res.json(approve(db, req.body?.items, true)));
@@ -301,6 +409,7 @@ export function mountStatements(app, db, dir) {
   router.get('/inbox', (_req, res) => res.json(inbox.status()));
   // Never forward body-parser snippets, SQL errors or subprocess diagnostics to Express logs.
   router.use((err, _req, res, _next) => {
+    res.locals.fault = err;
     const known = err instanceof RequestError;
     const status = known ? err.status : err.status === 413 ? 413 : err.status === 400 ? 400 : 422;
     const error = known ? err.message : err.message === 'inbox_unavailable' ? 'inbox_unavailable' : 'statement_error';

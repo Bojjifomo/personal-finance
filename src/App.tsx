@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { StatementsView } from './components/StatementsView';
 import { api, statements } from './api';
-import type { AppSettings, MonthlyReport, StatementCounts, Transaction } from './types';
+import type { AppSettings, CashflowLabData, MonthlyReport, StatementCounts, Transaction } from './types';
 import { getCurrentMonthKey, shiftMonthKey } from './utils/format';
 import { OverviewView } from './components/OverviewView';
 import { LedgerView } from './components/LedgerView';
+import { trackScreen, watchProblems } from './activity';
 import { AnalyticsView } from './components/AnalyticsView';
+import { BacklogCard } from './components/BacklogCard';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { AiCoachView } from './components/AiCoachView';
 import { SettingsView } from './components/SettingsView';
 import { QuickAddSheet } from './components/QuickAddSheet';
@@ -29,6 +32,7 @@ export function App() {
   const [tab, setTab] = useState<TabKey>('overview');
   const [monthKey, setMonthKey] = useState<string>(getCurrentMonthKey);
   const [report, setReport] = useState<MonthlyReport | null>(null);
+  const [labData, setLabData] = useState<CashflowLabData | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [ledgerCategoryFilter, setLedgerCategoryFilter] = useState<number | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
@@ -81,6 +85,21 @@ export function App() {
     loadData();
   }, [loadData, refreshSignal]);
 
+  // Loaded separately so a problem here never hides the main report.
+  useEffect(() => {
+    if (!unlocked) return;
+    let active = true;
+    api.getCashflowLab(monthKey)
+      .then((data) => { if (active) setLabData(data); })
+      .catch((err: Error & { status?: number }) => {
+        if (!active) return;
+        setLabData(null);
+        if (err.status === 401) setUnlocked(false);
+      });
+    return () => { active = false; };
+  }, [monthKey, unlocked, refreshSignal]);
+  const lab = labData?.monthKey === monthKey ? labData : null;
+
   const bumpRefresh = useCallback(() => setRefreshSignal((n) => n + 1), []);
 
   const [counts, setCounts] = useState<StatementCounts>();
@@ -109,6 +128,15 @@ export function App() {
   }, [unlocked, refreshSignal]);
 
   useEffect(() => { window.scrollTo(0, 0); }, [tab]);
+
+  // Every screen change is logged, so the backlog shows what led to an error.
+  const [problem, setProblem] = useState(false);
+  const [lastTab, setLastTab] = useState<TabKey>('overview');
+  useEffect(() => watchProblems(() => setProblem(true)), []);
+  useEffect(() => {
+    trackScreen(!unlocked ? 'kunci' : sheetOpen ? `${tab}+catat` : tab);
+    if (tab !== 'settings') setLastTab(tab);
+  }, [tab, sheetOpen, unlocked]);
 
   const lock = useCallback(() => setUnlocked(false), []);
 
@@ -318,19 +346,27 @@ export function App() {
         </header>
 
         {offlineMsg && <div className="offline-banner">{offlineMsg}</div>}
+        {problem && tab !== 'settings' && (
+          <div className="problem-banner" role="alert">
+            <span>Ada error. Penyebabnya sudah tercatat.</span>
+            <button type="button" className="btn btn-danger" onClick={() => { setProblem(false); setTab('settings'); }}>Lapor</button>
+            <button type="button" className="btn btn-soft" onClick={() => setProblem(false)}>Tutup</button>
+          </div>
+        )}
+        {/* Kept outside the data check, so a report can be sent even when loading fails. */}
+        {tab === 'settings' && <div className="backlog-slot"><BacklogCard from={lastTab} /></div>}
 
         {!report || !settings ? (
           <div className="card empty-card" style={{ color: 'var(--ink-3)' }}>
             Menyiapkan data spending...
           </div>
         ) : (
-          <>
+          <ErrorBoundary key={tab}>
             {tab === 'statements' && (
               <StatementsView
                 categories={report.categories}
                 triggers={settings.impulse_triggers}
-                onUpdated={(message, month) => {
-                  if (month) setMonthKey(month);
+                onUpdated={(message) => {
                   showToast(message);
                   bumpRefresh();
                 }}
@@ -341,6 +377,7 @@ export function App() {
             {tab === 'overview' && (
               <OverviewView
                 report={report}
+                lab={lab}
                 onQuickAdd={openQuickAdd}
                 counts={counts}
                 onStatements={() => setTab('statements')}
@@ -371,6 +408,12 @@ export function App() {
             {tab === 'analytics' && (
               <AnalyticsView
                 report={report}
+                lab={lab}
+                onStatements={() => setTab('statements')}
+                onUpdated={(message) => {
+                  showToast(message);
+                  bumpRefresh();
+                }}
                 onSelectCategory={handleSelectCategory}
                 onRecategorize={handleRecategorize}
               />
@@ -395,7 +438,7 @@ export function App() {
                 }}
               />
             )}
-          </>
+          </ErrorBoundary>
         )}
       </main>
 

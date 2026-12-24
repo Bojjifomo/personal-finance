@@ -64,6 +64,15 @@ npm test
 npm run eval
 ```
 
+## Backlog harian (lapor error)
+
+Buka **Atur Pos & Setup → Backlog hari ini**, tulis masalahnya, tap **Salin laporan**, lalu tempel ke Claude. Dari terminal Mac mini: `npm run saku -- backlog`.
+
+- Berisi urutan kegiatan, penyebab error (file dan baris), hasil impor statement, versi server dan app, serta kondisi data dalam angka jumlah.
+- Tidak berisi nama merchant, nominal, nomor rekening, PIN, atau password. Teks statement hanya muncul sebagai pola: `A` = kata, `9` = angka. Isi catatan ikut apa adanya.
+- Terhapus otomatis setiap ganti hari, maksimal 500 baris.
+- Lokasi `index-xxxx.js:baris:kolom` berasal dari bundle. Untuk mencari baris aslinya, checkout commit di laporan lalu jalankan `npx vite build --sourcemap hidden --outDir /tmp/saku-map`.
+
 ## Project Skills
 
 Repo ini menyertakan 2 specialized skills di `.agents/skills/`:

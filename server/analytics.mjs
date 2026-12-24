@@ -1,4 +1,4 @@
-import { ensureMonthBudgets, getMonthKey, getSettings, prevMonthKey } from './db.mjs';
+import { getMonthKey, getSettings, isMonthKey, prevMonthKey, resolveMonthBudgets } from './db.mjs';
 import { auditDescriptionCategories } from './categorizer.mjs';
 
 const ID_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
@@ -6,6 +6,9 @@ const ID_MONTHS_FULL = [
   'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
   'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
 ];
+// The secondary share of a split, clamped as in the Fund export. Zero for plain tags.
+const SPLIT = `(CASE WHEN sc.id IS NULL THEN 0
+  ELSE MIN(t.amount, MAX(0, COALESCE(t.secondary_amount, 0))) END)`;
 const ID_DAYS = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
 
 export function formatMonthLabel(monthKey, full = false) {
@@ -48,11 +51,13 @@ function getTimeBucket(timeStr) {
   return 'Late Night (22-05)';
 }
 
-function medianAmount(rows) {
-  const amounts = rows.map((row) => row.amount).sort((a, b) => a - b);
+export function median(values) {
+  const amounts = [...values].sort((a, b) => a - b);
   const mid = Math.floor(amounts.length / 2);
   return amounts.length % 2 ? amounts[mid] : (amounts[mid - 1] + amounts[mid]) / 2;
 }
+
+const medianAmount = (rows) => median(rows.map((row) => row.amount));
 
 // Use the ledger for amounts, accounts and dates so edits and deletions take effect.
 // Only the stable merchant key and installment flag come from staging.
@@ -109,8 +114,8 @@ function recurringCharges(rows) {
 }
 
 export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
-  const monthKey = /^\d{4}-\d{2}$/.test(rawMonthKey || '') ? rawMonthKey : getMonthKey(now);
-  ensureMonthBudgets(db, monthKey);
+  const monthKey = isMonthKey(rawMonthKey) ? rawMonthKey : getMonthKey(now);
+  const budgets = resolveMonthBudgets(db, monthKey, now);
 
   const settings = getSettings(db);
   const [year, month] = monthKey.split('-').map(Number);
@@ -140,14 +145,11 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
       c.icon,
       c.default_budget,
       c.sort_order,
-      c.is_archived,
-      COALESCE(mb.allocated_amount, c.default_budget) AS allocated_amount
+      c.is_archived
     FROM categories c
-    LEFT JOIN monthly_budgets mb
-      ON mb.category_id = c.id AND mb.month_key = ?
     WHERE c.is_archived = 0
     ORDER BY c.group_type ASC, c.sort_order ASC, c.id ASC
-  `).all(monthKey);
+  `).all();
 
   // Transactions for this month (with optional secondary dual-category join)
   const startDate = `${monthKey}-01`;
@@ -207,6 +209,13 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
   const timeMap = new Map(timeBucketsOrder.map((b) => [b, { bucket: b, total: 0, impulsive: 0, count: 0 }]));
 
   const smallTxMap = new Map();
+
+  // Statements carry no clock time, so bank rows hold a placeholder of 12:00.
+  // Leave them out of time-of-day patterns rather than report a false lunch peak.
+  const bankIds = new Set(db.prepare(`
+    SELECT t.id FROM transactions t JOIN statement_items s ON s.transaction_id = t.id
+    WHERE t.date BETWEEN ? AND ?
+  `).all(startDate, endDate).map((row) => row.id));
 
   for (const tx of txRows) {
     const amt = Number(tx.amount) || 0;
@@ -272,7 +281,7 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
 
     // Time of day
     const tb = getTimeBucket(tx.time);
-    const tbEntry = timeMap.get(tb);
+    const tbEntry = bankIds.has(tx.id) ? null : timeMap.get(tb);
     if (tbEntry) {
       tbEntry.total += amt;
       tbEntry.count += 1;
@@ -302,7 +311,7 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
   let wantsAllocated = 0;
 
   const categories = catRows.map((c) => {
-    const allocated = Number(c.allocated_amount) || 0;
+    const allocated = Number(budgets.get(c.id)) || 0;
     const spent = spentByCat.get(c.id) || 0;
     const remaining = allocated - spent;
     const percentUsed = allocated > 0 ? Math.round((spent / allocated) * 1000) / 10 : spent > 0 ? 100 : 0;
@@ -386,11 +395,14 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
       SELECT
         COALESCE(SUM(t.amount), 0) AS spent,
         COALESCE(SUM(CASE WHEN t.is_impulsive = 1 THEN t.amount ELSE 0 END), 0) AS impulsive,
-        COALESCE(SUM(CASE WHEN c.group_type = 'Needs' THEN t.amount ELSE 0 END), 0) AS needs,
-        COALESCE(SUM(CASE WHEN c.group_type = 'Wants' THEN t.amount ELSE 0 END), 0) AS wants,
+        COALESCE(SUM(CASE WHEN c.group_type = 'Needs' THEN t.amount - ${SPLIT} ELSE 0 END
+          + CASE WHEN sc.group_type = 'Needs' THEN ${SPLIT} ELSE 0 END), 0) AS needs,
+        COALESCE(SUM(CASE WHEN c.group_type = 'Wants' THEN t.amount - ${SPLIT} ELSE 0 END
+          + CASE WHEN sc.group_type = 'Wants' THEN ${SPLIT} ELSE 0 END), 0) AS wants,
         COUNT(*) AS count
       FROM transactions t
       JOIN categories c ON c.id = t.category_id
+      LEFT JOIN categories sc ON sc.id = t.secondary_category_id
       WHERE t.date >= ? AND t.date <= ?
     `).get(s, e);
 
@@ -400,7 +412,7 @@ export function getMonthlyReport(db, rawMonthKey, now = new Date()) {
       WHERE month_key = ?
     `).get(mk);
 
-    const fallbackBudget = bRow.budgeted > 0 ? bRow.budgeted : totalAllocatedSum;
+    const fallbackBudget = bRow.budgeted > 0 && mk <= curMonthKey ? bRow.budgeted : totalAllocatedSum;
 
     return {
       monthKey: mk,

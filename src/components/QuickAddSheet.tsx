@@ -364,7 +364,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
           <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800, letterSpacing: '-0.02em' }}>
             {editingTx ? 'Edit Pengeluaran' : 'Catat Pengeluaran'}
           </h2>
-          <button type="button" className="icon-btn" style={{ width: 34, height: 34 }} onClick={onClose} aria-label="Tutup">
+          <button type="button" className="icon-btn" style={{ width: 44, height: 44 }} onClick={onClose} aria-label="Tutup">
             <IconClose size={18} />
           </button>
         </div>
@@ -460,7 +460,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                   key={val}
                   type="button"
                   className="chip num"
-                  style={{ minHeight: 32, fontSize: 12 }}
+                  style={{ minHeight: 44, fontSize: 12 }}
                   onClick={() => setAmountStr(formatInputDots(String(numericAmount + val)))}
                 >
                   +{val / 1000}rb
@@ -470,7 +470,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                 <button
                   type="button"
                   className="chip"
-                  style={{ minHeight: 32, fontSize: 12 }}
+                  style={{ minHeight: 44, fontSize: 12 }}
                   onClick={() => setAmountStr('')}
                 >
                   Reset
@@ -536,7 +536,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  style={{ minHeight: 32, padding: '0 12px', fontSize: 12, flexShrink: 0 }}
+                  style={{ minHeight: 44, padding: '0 12px', fontSize: 12, flexShrink: 0 }}
                   onClick={applySuggestion}
                 >
                   Terapkan
@@ -554,7 +554,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
               <button
                 type="button"
                 className={`chip ${dualMode ? 'active-brand' : ''}`}
-                style={{ minHeight: 28, padding: '0 10px', fontSize: 11.5 }}
+                style={{ minHeight: 44, padding: '0 10px', fontSize: 11.5 }}
                 onClick={() => {
                   const next = !dualMode;
                   setDualMode(next);
@@ -609,7 +609,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                   <button
                     type="button"
                     className={`seg-btn ${!splitBudget ? 'active' : ''}`}
-                    style={{ minHeight: 34, fontSize: 12.5 }}
+                    style={{ minHeight: 44, fontSize: 12.5 }}
                     onClick={() => {
                       setSplitBudget(false);
                       setSecondaryAmountStr('');
@@ -620,7 +620,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                   <button
                     type="button"
                     className={`seg-btn ${splitBudget ? 'active' : ''}`}
-                    style={{ minHeight: 34, fontSize: 12.5 }}
+                    style={{ minHeight: 44, fontSize: 12.5 }}
                     onClick={() => {
                       setSplitBudget(true);
                       if (!parseDigits(secondaryAmountStr) && numericAmount >= 2000) {
@@ -645,7 +645,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                         type="text"
                         inputMode="numeric"
                         className="input num"
-                        style={{ width: 112, minHeight: 34, padding: '5px 8px', textAlign: 'right', fontWeight: 700 }}
+                        style={{ width: 112, minHeight: 44, padding: '5px 8px', textAlign: 'right', fontWeight: 700 }}
                         value={secondaryAmountStr}
                         onChange={(e) => setSecondaryAmountStr(formatInputDots(e.target.value))}
                       />
@@ -654,7 +654,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                       <button
                         type="button"
                         className="chip"
-                        style={{ minHeight: 30, fontSize: 11.5 }}
+                        style={{ minHeight: 44, fontSize: 11.5 }}
                         onClick={() => setSecondaryAmountStr(formatInputDots(String(Math.round(numericAmount / 2))))}
                       >
                         50/50
@@ -697,7 +697,7 @@ export const QuickAddSheet: React.FC<QuickAddSheetProps> = ({
                     key={t}
                     type="button"
                     className={`chip ${trigger === t ? 'active-warn' : ''}`}
-                    style={{ minHeight: 32, fontSize: 12 }}
+                    style={{ minHeight: 44, fontSize: 12 }}
                     onClick={() => setTrigger(trigger === t ? '' : t)}
                   >
                     {t}
