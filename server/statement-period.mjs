@@ -46,6 +46,31 @@ function rowDates(text) {
   return rows;
 }
 
+/**
+ * Card rows start with two dates. Write "24 OKT 26 OKT" and "24-OKT-26 26-OKT-26" the way the
+ * parser expects, or it takes the bill for a debit statement.
+ */
+function tidyCardRows(text) {
+  const spaced = new RegExp(`^([ \\t]*)(\\d{1,2}) (${MONTH})[ \\t]+(\\d{1,2}) (${MONTH})(?=[ \\t]|$)`, 'gim');
+  const yearly = new RegExp(`^([ \\t]*\\d{1,2}[/-](?:\\d{1,2}|${MONTH})[/-])(\\d{2})([ \\t]+\\d{1,2}[/-](?:\\d{1,2}|${MONTH})[/-])(\\d{2})(?=[ \\t]|$)`, 'gim');
+  let card = false;
+  const tidy = text
+    .replace(spaced, (_, pad, d1, m1, d2, m2) => { card = true; return `${pad}${d1}-${m1} ${d2}-${m2}`; })
+    .replace(yearly, (_, first, y1, second, y2) => { card = true; return `${first}20${y1}${second}20${y2}`; });
+  return { text: tidy, card };
+}
+
+/** Card transactions whose dates are in the text but which the parser did not return. */
+export function unreadRows(text, parsed) {
+  if (parsed.sourceType !== 'bca_cc') return 0;
+  const date = `\\d{1,2}[/ -](?:\\d{1,2}|${MONTH})(?:[/-](?:20)?\\d{2})?(?![\\d/-])`;
+  const start = new RegExp(`^[ \\t]*(${date})([ \\t]+${date})?(?=[ \\t]|$)(?![ \\t]+20\\d{2}\\b)`, 'gim');
+  // Two dates make one row, whether they share a line or not.
+  let dates = 0;
+  for (const match of tidyCardRows(text).text.matchAll(start)) dates += match[2] ? 2 : 1;
+  return Math.max(0, Math.floor(dates / 2) - parsed.rows.length);
+}
+
 function lastOccurrence([month, day], end) {
   const year = new Date(end).getUTCFullYear();
   const ms = utc(year, month, day);
@@ -78,9 +103,17 @@ function closingDate(rows, dates) {
  * Parse a statement and resolve its period without asking.
  * `assumeRecent` allows the latest possible year when the document prints none.
  */
-export function parseWithPeriod(text, { period, sourceType, assumeRecent = false, now = Date.now() } = {}) {
+export function parseWithPeriod(source, { period, sourceType: chosen, assumeRecent = false, now = Date.now() } = {}) {
+  const { text, card } = tidyCardRows(source);
+  const sourceType = chosen ?? (card ? 'bca_cc' : undefined);
   try {
-    return { ...parseStatement(text, { period, sourceType }), periodFrom: period ? 'dipilih' : 'tertulis' };
+    let parsed = parseStatement(text, { period, sourceType });
+    // A heading such as "20 NOVEMBER 2026" just above the table would be paired with the first row's date.
+    const body = text.replace(new RegExp(`^[ \\t]*\\d{1,2} ${MONTH} 20\\d{2}[ \\t]*$`, 'gim'), '');
+    if (parsed.sourceType === 'bca_cc' && body !== text) {
+      parsed = parseStatement(body, { sourceType: 'bca_cc', period: parsed.periodStart + '/' + parsed.periodEnd });
+    }
+    return { ...parsed, periodFrom: period ? 'dipilih' : 'tertulis' };
   } catch (err) {
     if (err.message !== 'needs_period') throw err;
     const today = Math.floor(now / DAY) * DAY + DAY; // One day of slack for the time zone.

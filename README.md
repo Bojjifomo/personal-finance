@@ -46,6 +46,9 @@ Baca panduan lengkap Mac mini → iPhone (Tailscale HTTPS, Always-On, Apple Shor
 # Cek status LaunchAgent, HTTP API, SQLite, Tailscale & Ollama
 npm run macmini:status
 
+# Update ke versi terbaru: backup, ambil, build, restart, lalu cek versi yang jalan
+npm run update
+
 # Backup aman SQLite (atomic WAL-safe, rotasi 30 file)
 npm run backup
 

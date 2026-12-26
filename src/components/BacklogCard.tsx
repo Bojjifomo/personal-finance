@@ -84,7 +84,7 @@ export function BacklogCard({ from }: { from: string }) {
       {message && <div role="status">{message}</div>}
       <p className="section-meta">
         {backlog ? `${backlog.total} kegiatan, ${backlog.notes} catatan. ` : ''}Terhapus otomatis setiap ganti hari.
-        Nama merchant, nominal, rekening, dan PIN tidak dicatat. Isi catatanmu ikut apa adanya.
+        Nama merchant, nominal, rekening, dan PIN tidak dicatat. Isi catatanmu ikut apa adanya.{backlog ? ` Versi ${backlog.version}.` : ''}
       </p>
       {backlog && (
         <details className="lab-details" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
