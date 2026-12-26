@@ -22,7 +22,7 @@ function readFile(file: File) {
 function formatImportError(code?: string | null) {
   switch (code) {
     case 'needs_password':
-      return 'PDF terkunci — masukkan password (format DDMMYYYY untuk e-Statement CC BCA).';
+      return 'PDF ini terkunci. Masukkan password-nya di bawah.';
     case 'needs_period':
       return 'Tidak ada tahun yang tertulis di berkas ini. Pilih bulan statement di bawah.';
     case 'unsupported_pdf':
@@ -36,57 +36,55 @@ function formatImportError(code?: string | null) {
   }
 }
 
-function RetryCard({ entry, file, busy, onRetry }: {
+/** Asks for the one thing a chosen file still needs: its password, or a month when none is printed. */
+function RetryCard({ entry, busy, onRetry }: {
   entry: BankImport;
-  file?: File;
   busy: boolean;
-  onRetry: (entry: BankImport, password: string, period: string, file?: File) => void;
+  onRetry: (entry: BankImport, password: string, period: string) => void;
 }) {
   const password = useRef<HTMLInputElement>(null);
   const needsPassword = entry.status === 'needs_password';
   const [period, setPeriod] = useState('');
-  const [selected, setSelected] = useState<File>();
   const [error, setError] = useState('');
   return (
-    <div className="dual-split-box">
-      <strong className="statement-line"><IconLock /> Impor #{entry.id} · {needsPassword ? 'PDF terkunci' : 'Periode belum jelas'}</strong>
-      {entry.origin === 'upload' && !file && (
-        <label className="field">Pilih ulang berkas yang sama
-          <input type="file" className="input" accept=".pdf,.csv" onChange={(e) => setSelected(e.target.files?.[0])} />
+    <form className="dual-split-box" onSubmit={(e) => {
+      e.preventDefault();
+      const value = password.current?.value ?? '';
+      if (needsPassword && (!value.trim() || [...value].length > 64 || /[\p{C}\p{Zl}\p{Zp}]/u.test(value))) {
+        setError('Password harus 1–64 karakter.');
+        return;
+      }
+      if (password.current) password.current.value = '';
+      setError('');
+      onRetry(entry, value, period);
+    }}>
+      {needsPassword ? (
+        <label className="field"><span className="statement-line"><IconLock size={16} /> Password PDF</span>
+          <input ref={password} className="input" type="password" autoComplete="off" autoFocus
+            autoCorrect="off" autoCapitalize="none" spellCheck={false} placeholder="Kartu kredit BCA: tanggal lahir DDMMYYYY" />
         </label>
-      )}
-      {!needsPassword && (
+      ) : (
         <label className="field">Bulan statement
           <input className="input" type="month" value={period} onChange={(e) => setPeriod(e.target.value)} />
         </label>
       )}
-      <label className="field">Password PDF {!needsPassword && '(jika terkunci)'}
-        <input ref={password} className="input" type="password" autoComplete="off"
-          autoCorrect="off" autoCapitalize="none" spellCheck={false} placeholder="Format DDMMYYYY (mis. tgl lahir CC BCA)" />
-      </label>
       {error && <span role="alert">{error}</span>}
-      <button className="btn btn-primary" disabled={busy || (!needsPassword && !period) ||
-        (entry.origin === 'upload' && !file && !selected)} onClick={() => {
-          const value = password.current!.value;
-          password.current!.value = '';
-          if ((needsPassword || value) && (!value.trim() || [...value].length > 64 || /[\p{C}\p{Zl}\p{Zp}]/u.test(value))) {
-            setError('Gunakan 1–64 karakter yang dapat dicetak.');
-            return;
-          }
-          setError('');
-          onRetry(entry, value, period, file || selected);
-        }}>Buka & proses</button>
-    </div>
+      <button type="submit" className="btn btn-primary" disabled={busy || (!needsPassword && !period)}>
+        {busy ? 'Memproses…' : 'Buka & proses'}
+      </button>
+    </form>
   );
 }
 
 export function StatementUpload({ imports, onImported, onError }: UploadProps) {
   const files = useRef(new Map<number, File>());
   const input = useRef<HTMLInputElement>(null);
-  const upfrontPassword = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const pending = imports.filter((entry) => ['needs_password', 'needs_period'].includes(entry.status));
+  const unfinished = (entry: BankImport) => ['needs_password', 'needs_period'].includes(entry.status);
+  // An upload can only continue while its file is still open here. Otherwise it is picked again.
+  const canContinue = (entry: BankImport) => entry.origin !== 'upload' || files.current.has(entry.id);
+  const pending = imports.filter((entry) => unfinished(entry) && canContinue(entry));
 
   async function send(file?: File, entry?: BankImport, password?: string, period?: string) {
     if (file && (!file.size || file.size > 8 * 1024 * 1024)) {
@@ -103,14 +101,14 @@ export function StatementUpload({ imports, onImported, onError }: UploadProps) {
       if (file && bank.origin === 'upload' && ['needs_password', 'needs_period'].includes(bank.status)) {
         files.current.set(bank.id, file);
       } else files.current.delete(bank.id);
-      const notice = bank.status === 'needs_password'
-        ? (password ? 'Password PDF tidak cocok. Coba cek format DDMMYYYY.' : formatImportError('needs_password'))
-        : bank.status === 'needs_period' ? formatImportError('needs_period')
-        : bank.status === 'failed' ? formatImportError(bank.error_code)
-        : result.duplicate ? 'Statement ini sudah diimpor sebelumnya.'
-        : `Impor #${bank.id} selesai. Duplikat dilewati: ${bank.duplicate_count}.`;
+      const notice = bank.status === 'needs_password' && password ? 'Password tidak cocok. Coba lagi.'
+        : bank.status !== 'staged' ? formatImportError(bank.error_code ?? bank.status)
+        : result.duplicate ? 'Statement ini sudah pernah diimpor.'
+        : result.unread ? `Hanya sebagian yang terbaca: ${result.unread} transaksi terlewat. Salin laporan di Backlog hari ini sebelum mencatat.`
+        : `Impor selesai.${bank.duplicate_count ? ` ${bank.duplicate_count} transaksi yang sudah ada dilewati.` : ''}`;
       setMessage(notice);
-      onImported(notice);
+      // A question is already shown next to its field, so it needs no second message.
+      onImported(unfinished(bank) ? '' : notice);
     } catch (err) {
       onError(err);
       setMessage('Periksa berkas dan password yang dimasukkan, lalu coba lagi.');
@@ -124,56 +122,33 @@ export function StatementUpload({ imports, onImported, onError }: UploadProps) {
       <div className="statement-row">
         <div>
           <h2 className="section-title">Impor statement</h2>
-          <div className="section-meta">Debit CSV / PDF · Kartu kredit PDF (berpassword) · Maks. 8 MB</div>
+          <div className="section-meta">PDF atau CSV dari BCA. Password dan bulan tidak perlu disiapkan; app akan bertanya kalau memang perlu.</div>
         </div>
         <input type="file" accept=".pdf,.csv" hidden ref={input} onChange={(e) => {
           const file = e.target.files?.[0];
           e.target.value = '';
           if (!file) return;
-          const pw = upfrontPassword.current?.value || '';
-          if (upfrontPassword.current) upfrontPassword.current.value = '';
-          if (pw && (!pw.trim() || [...pw].length > 64 || /[\p{C}\p{Zl}\p{Zp}]/u.test(pw))) {
-            setMessage('Password PDF harus 1–64 karakter yang dapat dicetak.');
-            return;
-          }
-          void send(file, undefined, pw || undefined);
+          void send(file);
         }} />
         <button className="btn btn-primary" disabled={busy} onClick={() => input.current?.click()}>
           <IconUpload size={17} />{busy ? 'Memproses…' : 'Pilih berkas'}
         </button>
       </div>
 
-      {/* Optional upfront password for BCA Credit Card e-Statements (cleared right after upload, never saved to DB) */}
-      <label className="field">
-        <span className="field-label">Password PDF e-Statement (opsional — isi dulu jika upload CC BCA)</span>
-        <input
-          ref={upfrontPassword}
-          type="password"
-          className="input"
-          autoComplete="off"
-          autoCorrect="off"
-          autoCapitalize="none"
-          spellCheck={false}
-          placeholder="Contoh format tanggal lahir DDMMYYYY"
-        />
-      </label>
-
-      <div className="statement-line section-meta">
-        <IconLock size={16} />
-        <span style={{ flex: 1 }}>Bulan statement dibaca otomatis. Semua diproses di Mac mini dan password tidak disimpan. Untuk 1 transaksi dari screenshot QRIS/struk, pakai tombol <strong>+</strong>.</span>
-      </div>
       {message && <strong role="status">{message}</strong>}
       {pending.map((entry) => (
-        <RetryCard key={entry.id} entry={entry} busy={busy} file={files.current.get(entry.id)}
-          onRetry={(item, pass, date, file) => void send(file, item, pass, date)} />
+        <RetryCard key={entry.id} entry={entry} busy={busy}
+          onRetry={(item, pass, date) => void send(files.current.get(item.id), item, pass, date)} />
       ))}
       {imports.length > 0 && (
         <details>
           <summary>Riwayat impor ({imports.length})</summary>
+          <p className="section-meta">Semua diproses di Mac mini. Password tidak disimpan.</p>
           {imports.map((i) => (
             <div className="statement-row section-meta" key={i.id}>
               <span>#{i.id} · {i.origin} · {i.source_type === 'bca_cc' ? 'Kartu Kredit' : i.source_type ? 'BCA' : '—'} {i.period_start}</span>
-              <span>{i.status === 'staged' ? `Diproses · ${i.duplicate_count} duplikat` : i.error_code || i.status}</span>
+              <span>{i.status === 'staged' ? `Selesai · ${i.duplicate_count} duplikat`
+                : unfinished(i) ? 'Belum selesai, pilih lagi berkasnya' : 'Gagal dibaca'}</span>
             </div>
           ))}
         </details>

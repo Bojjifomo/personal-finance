@@ -74,6 +74,7 @@ export const api = {
 
   getReport: (monthKey: string) => request<MonthlyReport>(`/api/report?month=${encodeURIComponent(monthKey)}`),
 
+  getVersion: () => request<{ server: string; app: string }>('/api/activity/version', { cache: 'no-store' }),
   getBacklog: () => request<Backlog>('/api/activity'),
   addBacklogNote: (text: string, screen: string) =>
     request<unknown>('/api/activity/note', { method: 'POST', body: JSON.stringify({ text, screen }) }),
@@ -220,7 +221,7 @@ function statement<T>(path: string, method = 'GET', payload?: unknown) {
   });
 }
 
-type ImportResult = { import: BankImport; duplicate: boolean };
+type ImportResult = { import: BankImport; duplicate: boolean; unread?: number };
 function fileToBase64(file: File) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();

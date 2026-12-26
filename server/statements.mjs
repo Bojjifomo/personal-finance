@@ -1,6 +1,6 @@
 import express from 'express';
 import { IMPULSE_TRIGGERS, atomic, setSetting } from './db.mjs';
-import { parseWithPeriod } from './statement-period.mjs';
+import { parseWithPeriod, unreadRows } from './statement-period.mjs';
 import { extractStatement, MAX_STATEMENT_BYTES, validatePassword } from './statement-extractor.mjs';
 import { candidates, classify, exclusions, identify, sha256, tidyMerchant } from './statement-rules.mjs';
 import { frames, scrub, shapes } from './activity.mjs';
@@ -76,7 +76,11 @@ function describeIngest(db, { bytes, origin, text, parsed, fault, result }) {
   }
   // Show the layout when the parser failed or read fewer rows than the text seems to hold.
   if (text !== undefined && fault) detail.bentuk = shapes(lines, 40);
-  else if (parsed && dated.length > parsed.rows.length) detail.bentuk = shapes(dated, 20);
+  else if (result.unread) {
+    // Neighbouring lines matter when dates and amounts were separated.
+    detail.tidakTerbaca = result.unread;
+    detail.bentuk = shapes(lines, 40);
+  } else if (parsed && dated.length > parsed.rows.length) detail.bentuk = shapes(dated, 20);
   return detail;
 }
 
@@ -98,13 +102,20 @@ async function ingest(db, bytes, origin, options = {}, previous, log = () => {})
 
   // Extraction may await a child process. Recheck the hash under the writer lock.
   const started = performance.now();
-  let parsed, text, fault, error = null;
+  let parsed, text, fault, error = null, unread = 0;
   try {
     text = await extractStatement(bytes, password);
     parsed = parseWithPeriod(text, {
       period, sourceType: sourceType ?? previous?.source_type ?? undefined,
       assumeRecent: bytes.subarray(0, 5).toString('latin1') === '%PDF-',
     });
+    unread = unreadRows(text, parsed);
+    if (unread > parsed.rows.length) {
+      // Mostly unread means the layout was misunderstood. Stage nothing, so the file can be sent again.
+      fault = new Error(`terbaca ${parsed.rows.length}, terlewat ${unread}`);
+      error = 'invalid_statement';
+      parsed = undefined;
+    }
   } catch (err) {
     fault = err;
     error = ['needs_password', 'needs_period', 'unsupported_pdf', 'invalid_period'].includes(err.message)
@@ -129,11 +140,11 @@ async function ingest(db, bytes, origin, options = {}, previous, log = () => {})
       const n = stage(db, id, parsed);
       db.prepare('UPDATE statement_imports SET duplicate_count=? WHERE id=?').run(n, id);
     }
-    return { import: publicImport(byHash(db, hash)), duplicate: false };
+    return { import: publicImport(byHash(db, hash)), duplicate: false, ...(parsed && unread ? { unread } : {}) };
   });
   try {
     log('statement', 'impor', describeIngest(db, { bytes, origin, text, parsed, fault, result }),
-      { level: result.import.status === 'failed' ? 'error' : fault ? 'gagal' : 'info', ms: Math.round(performance.now() - started) });
+      { level: result.import.status === 'failed' ? 'error' : fault || result.unread ? 'gagal' : 'info', ms: Math.round(performance.now() - started) });
   } catch { /* A failed description must not fail the import. */ }
   return result;
 }

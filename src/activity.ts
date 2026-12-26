@@ -1,4 +1,4 @@
-import { getStoredSession } from './api';
+import { api, getStoredSession } from './api';
 
 // Sends what happened in the app to today's backlog on the Mac. The server strips
 // names and numbers again, so nothing personal depends on this file alone.
@@ -96,13 +96,34 @@ export function watchProblems(listener: () => void) {
   return () => { onProblem = () => {}; };
 }
 
+const RELOADED = 'saku_reloaded';
+const bundle = import.meta.url.split('/').pop()?.split('?')[0] ?? '';
+
+/**
+ * An installed app can stay open for days and keep running old code. Load the new version when
+ * it comes back into view, but never over something half filled in, and only once per version.
+ */
+async function reloadIfUpdated() {
+  if (!/^index-.*\.js$/.test(bundle)) return;
+  const busy = () => document.querySelector('[role=dialog], dialog[open], form.dual-split-box') !== null ||
+    [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input[type=password], textarea')].some((el) => el.value);
+  try {
+    const { app } = await api.getVersion();
+    if (!app.startsWith('index-') || app === bundle || sessionStorage.getItem(RELOADED) === app || busy()) return;
+    sessionStorage.setItem(RELOADED, app);
+    location.reload();
+  } catch {
+    // Locked or offline. The next return to the app tries again.
+  }
+}
+
 export function startActivity() {
   restore();
   const phone = /iPhone|iPad|Android|Macintosh|Windows/.exec(navigator.userAgent)?.[0] ?? '?';
   const version = /(?:Version|Chrome)\/(\d+)/.exec(navigator.userAgent)?.[1] ?? '?';
   const installed = window.matchMedia('(display-mode: standalone)').matches ? 'app' : 'browser';
   track('buka', {
-    bundle: import.meta.url.split('/').pop()?.split('?')[0],
+    bundle,
     device: `${phone} v${version} ${installed} ${window.innerWidth}x${window.innerHeight}`,
   });
   window.addEventListener('error', (e) => {
@@ -112,5 +133,5 @@ export function startActivity() {
     const reason = e.reason as { message?: string; stack?: string } | undefined;
     track('promise', { message: reason?.message || String(e.reason), stack: reason?.stack });
   });
-  document.addEventListener('visibilitychange', () => { if (document.hidden) void flush(); });
+  document.addEventListener('visibilitychange', () => { void (document.hidden ? flush() : reloadIfUpdated()); });
 }

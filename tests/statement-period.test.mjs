@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createApp } from '../server/index.mjs';
-import { parseWithPeriod } from '../server/statement-period.mjs';
+import { parseWithPeriod, unreadRows } from '../server/statement-period.mjs';
 
 const now = Date.UTC(2026, 11, 24);
 const dates = (parsed) => parsed.rows.map((row) => row.date);
@@ -77,4 +77,43 @@ test('uploading an unfinished file again retries it', async (t) => {
   assert.deepEqual([again.import.status, again.duplicate, again.import.id], ['staged', false, 1]);
   assert.equal((await upload()).duplicate, true);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM statement_items').get().n, 3);
+});
+
+test('dates written with spaces or short years still make a card bill', () => {
+  for (const change of [(t) => t.replace(/^(\d\d)-(\w{3}) (\d\d)-(\w{3})/gm, '$1 $2 $3 $4'),
+    (t) => t.replace(/^(\d\d-\w{3}) (\d\d-\w{3})/gm, '$1-26 $2-26')]) {
+    const parsed = parseWithPeriod(change(card(['20 NOVEMBER 2026'])), { now });
+    assert.equal(parsed.sourceType, 'bca_cc');
+    assert.deepEqual(dates(parsed), ['2026-10-24', '2026-11-02', '2026-11-18']);
+    assert.equal(unreadRows(change(card(['20 NOVEMBER 2026'])), parsed), 0);
+  }
+});
+
+test('a bill read column by column stages nothing and says so', async (t) => {
+  const columns = ['KARTU KREDIT BCA', '20 NOVEMBER 2026', '24-OKT', '02-NOV', '18-NOV', '26-OKT', '03-NOV', '19-NOV',
+    'LUMINA SENJA', 'RIMBA KELANA', 'KOPI ANGKASA', '150.000', '75.000', '45.000'].join('\n');
+  const { app, db, stop, activity } = createApp({ dbPath: ':memory:', inboxDir: '' });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await stop();
+    db.close();
+  });
+  const origin = `http://127.0.0.1:${server.address().port}/api/`;
+  const res = await (await fetch(origin + 'statements/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: columns,
+  })).json();
+  assert.equal(res.import.status, 'failed');
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM statement_items').get().n, 0);
+  const report = activity.report();
+  assert.match(report, /terbaca 1, terlewat 2/);
+  assert.doesNotMatch(report, /LUMINA|150\.000/);
+  assert.deepEqual(Object.keys(await (await fetch(origin + 'activity/version')).json()), ['server', 'app']);
+});
+
+test('a heading date right above the table does not swallow the first row', () => {
+  const text = ['KARTU KREDIT BCA', 'TANGGAL REKENING', '20 NOVEMBER 2026', '24-OKT 26-OKT LUMINA SENJA 150.000', '18-NOV 19-NOV KOPI ANGKASA 45.000'].join('\n');
+  assert.deepEqual(dates(parseWithPeriod(text, { now })), ['2026-10-24', '2026-11-18']);
 });

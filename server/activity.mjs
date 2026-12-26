@@ -204,7 +204,7 @@ export function createActivity(db, { clock = Date.now, probes = {} } = {}) {
     purge();
     const row = db.prepare(`SELECT COALESCE(SUM(count),0) total, COALESCE(SUM(CASE WHEN level='error' THEN count END),0) errors,
       COALESCE(SUM(CASE WHEN level='gagal' THEN count END),0) failed, COALESCE(SUM(source='catatan'),0) notes FROM activity_log`).get();
-    return { day: localDay(clock()), ...row };
+    return { day: localDay(clock()), version: commit, ...row };
   }
 
   /** Counts and data checks only, so real data can be judged without being seen. */
@@ -292,6 +292,8 @@ export function createActivity(db, { clock = Date.now, probes = {} } = {}) {
       fromClient(req.body?.events);
       res.json({ ok: true });
     });
+    // The app compares this with its own file and reloads after an update.
+    app.get('/api/activity/version', (_req, res) => res.json({ server: commit, app: diskBundle() }));
     app.post('/api/activity/note', (req, res) => {
       const teks = String(req.body?.text ?? '').trim().slice(0, 1000);
       if (!teks) return res.status(400).json({ error: 'Tulis dulu masalahnya.' });

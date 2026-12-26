@@ -319,6 +319,7 @@ export interface Backlog {
   errors: number;
   failed: number;
   notes: number;
+  version: string;
   report: string;
 }
 

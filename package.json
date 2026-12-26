@@ -20,7 +20,8 @@
     "import:csv": "node --no-warnings=ExperimentalWarning scripts/import-gsheet-csv.mjs",
     "macmini:setup": "bash scripts/macmini-setup.sh",
     "macmini:status": "bash scripts/macmini-status.sh",
-    "backup": "bash scripts/backup-db.sh"
+    "backup": "bash scripts/backup-db.sh",
+    "update": "bash scripts/update.sh"
   },
   "dependencies": {
     "express": "^5.1.0",

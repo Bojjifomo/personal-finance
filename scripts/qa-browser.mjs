@@ -180,10 +180,16 @@ async function scenario(browser, width, height) {
     await (await unclear).setFiles({ name: 'unclear.csv', mimeType: 'text/csv',
       buffer: Buffer.from('Tanggal,Keterangan,Jumlah,DB/CR,Saldo\n02/11,QRIS ANGKASA,5000,DB,0') });
     const month = page.getByLabel('Bulan statement');
+    assert.equal(await page.locator('.toast').count(), 0, 'The question is asked once, beside its field');
     await month.waitFor();
     const spill = await month.evaluate((el) => el.getBoundingClientRect().right - el.closest('.dual-split-box').getBoundingClientRect().right);
     assert.ok(spill <= 0, 'The month field must stay inside its card');
     await inspect('Unclear period');
+    await month.fill('2026-11');
+    await button(page, 'Buka & proses').click();
+    await month.waitFor({ state: 'detached' });
+    assert.equal(db.prepare("SELECT count(*) n FROM statement_items WHERE tx_date='2026-11-02'").get().n, 1);
+    db.exec('DELETE FROM statement_items');
     db.exec('DELETE FROM statement_imports');
     await upload('02', 185000);
     await merchant.waitFor();
